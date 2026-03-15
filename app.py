@@ -1,811 +1,628 @@
 import os
-from dotenv import load_dotenv  # Add this import at the top
-
-load_dotenv()  # Load environment variables
-
-from flask import Flask, render_template_string, request, jsonify, session, redirect, url_for, flash
-import json
+import sqlite3
 import datetime
-import secrets
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from cryptography.hazmat.primitives import padding
-from cryptography.hazmat.backends import default_backend
-import base64
-import hashlib
 import re
+from flask import Flask, render_template_string, request, jsonify, session, redirect, flash
 
 app = Flask(__name__)
-# Use environment variable for secret key in production
 app.secret_key = os.environ.get('SECRET_KEY', 'healthcare-secret-key-2024')
 
-# ==================== IN-MEMORY DATA STORAGE ====================
-users = []
-patients = []
-appointments = []
-medical_records = []
-consent_records = []
-prescriptions = []
-pending_approvals = []  # Store users pending admin approval
+# ==================== DATABASE SETUP ====================
+DATABASE = 'healthcare.db'
 
-# ==================== PENDING APPROVAL STATUS ====================
-PENDING = "pending"
-APPROVED = "approved"
-REJECTED = "rejected"
+def get_db():
+    """Get database connection"""
+    conn = sqlite3.connect(DATABASE)
+    conn.row_factory = sqlite3.Row
+    return conn
 
-# ==================== PASSWORD VALIDATION ====================
-def validate_password(password):
-    """
-    Validate password strength:
-    - At least 8 characters
-    - At least one uppercase letter
-    - At least one lowercase letter
-    - At least one digit
-    - At least one special character
-    """
-    if len(password) < 8:
-        return False, "Password must be at least 8 characters long"
+def init_db():
+    """Initialize database tables"""
+    conn = get_db()
+    cursor = conn.cursor()
     
-    if not re.search(r'[A-Z]', password):
-        return False, "Password must contain at least one uppercase letter"
+    # Create users table
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            email TEXT UNIQUE NOT NULL,
+            password TEXT NOT NULL,
+            role TEXT NOT NULL,
+            first_name TEXT NOT NULL,
+            last_name TEXT NOT NULL,
+            phone TEXT,
+            specialization TEXT,
+            is_active BOOLEAN DEFAULT 0,
+            approval_status TEXT DEFAULT 'pending',
+            last_login TEXT,
+            login_count INTEGER DEFAULT 0,
+            created_at TEXT NOT NULL
+        )
+    ''')
     
-    if not re.search(r'[a-z]', password):
-        return False, "Password must contain at least one lowercase letter"
+    # Create patients table
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS patients (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            date_of_birth TEXT,
+            gender TEXT,
+            blood_type TEXT,
+            allergies TEXT,
+            emergency_contact TEXT,
+            address TEXT,
+            medical_history TEXT,
+            FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+        )
+    ''')
     
-    if not re.search(r'\d', password):
-        return False, "Password must contain at least one digit"
+    # Create appointments table
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS appointments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            patient_id INTEGER NOT NULL,
+            doctor_id INTEGER NOT NULL,
+            appointment_date TEXT NOT NULL,
+            status TEXT DEFAULT 'scheduled',
+            reason TEXT,
+            notes TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (patient_id) REFERENCES patients (id) ON DELETE CASCADE,
+            FOREIGN KEY (doctor_id) REFERENCES users (id) ON DELETE CASCADE
+        )
+    ''')
     
-    if not re.search(r'[!@#$%^&*(),.?":{}|<>]', password):
-        return False, "Password must contain at least one special character (!@#$%^&*(),.?\":{}|<>)"
+    # Create medical_records table
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS medical_records (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            patient_id INTEGER NOT NULL,
+            doctor_id INTEGER NOT NULL,
+            record_type TEXT NOT NULL,
+            title TEXT,
+            description TEXT,
+            diagnosis TEXT,
+            symptoms TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (patient_id) REFERENCES patients (id) ON DELETE CASCADE,
+            FOREIGN KEY (doctor_id) REFERENCES users (id) ON DELETE CASCADE
+        )
+    ''')
     
-    return True, "Password is valid"
+    # Create prescriptions table
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS prescriptions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            medical_record_id INTEGER NOT NULL,
+            medication_name TEXT NOT NULL,
+            dosage TEXT,
+            frequency TEXT,
+            duration TEXT,
+            instructions TEXT,
+            prescribed_date TEXT,
+            status TEXT DEFAULT 'active',
+            FOREIGN KEY (medical_record_id) REFERENCES medical_records (id) ON DELETE CASCADE
+        )
+    ''')
+    
+    # Create consent_records table
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS consent_records (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            patient_id INTEGER NOT NULL,
+            consent_type TEXT NOT NULL,
+            consent_given BOOLEAN DEFAULT 1,
+            purpose TEXT,
+            expiration_date TEXT,
+            recorded_by INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (patient_id) REFERENCES patients (id) ON DELETE CASCADE,
+            FOREIGN KEY (recorded_by) REFERENCES users (id)
+        )
+    ''')
+    
+    conn.commit()
+    conn.close()
+    print(" Database tables created/verified")
 
-# ==================== INITIAL DATA SETUP ====================
-def initialize_data():
-    """Initialize in-memory data storage with sample users and data"""
-    global users, patients, appointments, medical_records, consent_records, prescriptions, pending_approvals
+def seed_data():
+    """Insert sample data if database is empty"""
+    conn = get_db()
+    cursor = conn.cursor()
     
-    # Clear any existing data
-    users.clear()
-    patients.clear()
-    appointments.clear()
-    medical_records.clear()
-    consent_records.clear()
-    prescriptions.clear()
-    pending_approvals.clear()
+    # Check if users already exist
+    cursor.execute("SELECT COUNT(*) as count FROM users")
+    count = cursor.fetchone()['count']
     
-    # Create user IDs counter
-    user_id_counter = 1
-    patient_id_counter = 1
-    appointment_id_counter = 1
+    if count > 0:
+        print(" Data already exists, skipping seed")
+        conn.close()
+        return
     
-    # ==================== ADMIN ACCOUNTS (2 hardcoded - already approved) ====================
+    now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    
+    print(" Seeding database with initial data...")
+    
+    # ==================== ADMIN ACCOUNTS ====================
     admins = [
-        {
-            'id': user_id_counter, 
-            'username': 'adminmaster',
-            'email': 'admin@healthcenter.org',
-            'password': 'AdminMaster2024!',
-            'role': 'admin',
-            'first_name': 'System',
-            'last_name': 'Administrator',
-            'phone': '26650000001',
-            'is_active': True,
-            'approval_status': APPROVED,
-            'created_at': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        },
-        {
-            'id': user_id_counter + 1,
-            'username': 'superadmin',
-            'email': 'superadmin@healthcenter.org',
-            'password': 'SuperAdmin2024!',
-            'role': 'admin',
-            'first_name': 'Data',
-            'last_name': 'Manager',
-            'phone': '26650000002',
-            'is_active': True,
-            'approval_status': APPROVED,
-            'created_at': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        }
+        ('adminmaster', 'admin@healthcenter.org', 'AdminMaster2024!', 'admin', 'System', 'Administrator', '26650000001', None, 1, 'approved', now),
+        ('superadmin', 'superadmin@healthcenter.org', 'SuperAdmin2024!', 'admin', 'Data', 'Manager', '26650000002', None, 1, 'approved', now)
     ]
     
     for admin in admins:
-        users.append(admin)
-    user_id_counter += 2
+        cursor.execute('''
+            INSERT INTO users (username, email, password, role, first_name, last_name, phone, specialization, is_active, approval_status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', admin)
     
-    # ==================== DOCTORS (3 hardcoded - already approved) ====================
+    # ==================== DOCTORS ====================
     doctors = [
-        {
-            'id': user_id_counter,
-            'username': 'dr_thabo',
-            'email': 'thabo.mokoena@healthcenter.org',
-            'password': 'Doctor123!',
-            'role': 'doctor',
-            'first_name': 'Thabo',
-            'last_name': 'Mokoena',
-            'phone': '26650123456',
-            'specialization': 'General Medicine',
-            'is_active': True,
-            'approval_status': APPROVED,
-            'created_at': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        },
-        {
-            'id': user_id_counter + 1,
-            'username': 'dr_masechaba',
-            'email': 'masechaba.moloi@healthcenter.org',
-            'password': 'Doctor456!',
-            'role': 'doctor',
-            'first_name': 'Masechaba',
-            'last_name': 'Moloi',
-            'phone': '26650234567',
-            'specialization': 'Pediatrics',
-            'is_active': True,
-            'approval_status': APPROVED,
-            'created_at': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        },
-        {
-            'id': user_id_counter + 2,
-            'username': 'dr_sefako',
-            'email': 'sefako.mohale@healthcenter.org',
-            'password': 'Doctor789!',
-            'role': 'doctor',
-            'first_name': 'Sefako',
-            'last_name': 'Mohale',
-            'phone': '26650345678',
-            'specialization': 'Cardiology',
-            'is_active': True,
-            'approval_status': APPROVED,
-            'created_at': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        }
+        ('dr_thabo', 'thabo.mokoena@healthcenter.org', 'Doctor123!', 'doctor', 'Thabo', 'Mokoena', '26650123456', 'General Medicine', 1, 'approved', now),
+        ('dr_masechaba', 'masechaba.moloi@healthcenter.org', 'Doctor456!', 'doctor', 'Masechaba', 'Moloi', '26650234567', 'Pediatrics', 1, 'approved', now),
+        ('dr_sefako', 'sefako.mohale@healthcenter.org', 'Doctor789!', 'doctor', 'Sefako', 'Mohale', '26650345678', 'Cardiology', 1, 'approved', now)
     ]
     
     for doctor in doctors:
-        users.append(doctor)
-    user_id_counter += 3
+        cursor.execute('''
+            INSERT INTO users (username, email, password, role, first_name, last_name, phone, specialization, is_active, approval_status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', doctor)
     
-    # ==================== NURSES (2 hardcoded - already approved) ====================
+    # ==================== NURSES ====================
     nurses = [
-        {
-            'id': user_id_counter,
-            'username': 'nurse_mpho',
-            'email': 'mpho.letsie@healthcenter.org',
-            'password': 'Nurse123!',
-            'role': 'nurse',
-            'first_name': 'Mpho',
-            'last_name': 'Letsie',
-            'phone': '26650456789',
-            'is_active': True,
-            'approval_status': APPROVED,
-            'created_at': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        },
-        {
-            'id': user_id_counter + 1,
-            'username': 'nurse_lineo',
-            'email': 'lineo.mokhothu@healthcenter.org',
-            'password': 'Nurse456!',
-            'role': 'nurse',
-            'first_name': 'Lineo',
-            'last_name': 'Mokhothu',
-            'phone': '26650567890',
-            'is_active': True,
-            'approval_status': APPROVED,
-            'created_at': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        }
+        ('nurse_mpho', 'mpho.letsie@healthcenter.org', 'Nurse123!', 'nurse', 'Mpho', 'Letsie', '26650456789', None, 1, 'approved', now),
+        ('nurse_lineo', 'lineo.mokhothu@healthcenter.org', 'Nurse456!', 'nurse', 'Lineo', 'Mokhothu', '26650567890', None, 1, 'approved', now)
     ]
     
     for nurse in nurses:
-        users.append(nurse)
-    user_id_counter += 2
+        cursor.execute('''
+            INSERT INTO users (username, email, password, role, first_name, last_name, phone, specialization, is_active, approval_status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', nurse)
     
-    # ==================== PATIENTS (3 hardcoded - already approved) ====================
+    # ==================== PATIENTS ====================
     patients_data = [
-        {
-            'username': 'patient_tlali',
-            'email': 'tlali.mokone@gmail.com',
-            'password': 'Patient123!',
-            'first_name': 'Tlali',
-            'last_name': 'Mokone',
-            'phone': '26650678901',
-            'date_of_birth': '1985-06-15',
-            'gender': 'male',
-            'blood_type': 'O+',
-            'allergies': 'Penicillin, Peanuts',
-            'emergency_contact': '26650123456',
-            'address': '123 Maseru Street, Maseru',
-            'medical_history': 'Hypertension, Asthma'
-        },
-        {
-            'username': 'patient_lerato',
-            'email': 'lerato.khutlang@yahoo.com',
-            'password': 'Patient456!',
-            'first_name': 'Lerato',
-            'last_name': 'Khutlang',
-            'phone': '26650789012',
-            'date_of_birth': '1992-11-03',
-            'gender': 'female',
-            'blood_type': 'A-',
-            'allergies': 'None',
-            'emergency_contact': '26650234567',
-            'address': '456 Roma Road, Roma',
-            'medical_history': 'Diabetes type 2'
-        },
-        {
-            'username': 'patient_thabiso',
-            'email': 'thabiso.matsoso@outlook.com',
-            'password': 'Patient789!',
-            'first_name': 'Thabiso',
-            'last_name': 'Matsoso',
-            'phone': '26650890123',
-            'date_of_birth': '1978-03-22',
-            'gender': 'male',
-            'blood_type': 'B+',
-            'allergies': 'Sulfa drugs, Shellfish',
-            'emergency_contact': '26650345678',
-            'address': '789 Teyateyaneng Street, TY',
-            'medical_history': 'High cholesterol, Previous knee surgery (2019)'
-        }
+        ('patient_tlali', 'tlali.mokone@gmail.com', 'Patient123!', 'patient', 'Tlali', 'Mokone', '26650678901', None, 1, 'approved', now,
+         '1985-06-15', 'male', 'O+', 'Penicillin, Peanuts', '26650123456', '123 Maseru Street, Maseru', 'Hypertension, Asthma'),
+        ('patient_lerato', 'lerato.khutlang@yahoo.com', 'Patient456!', 'patient', 'Lerato', 'Khutlang', '26650789012', None, 1, 'approved', now,
+         '1992-11-03', 'female', 'A-', 'None', '26650234567', '456 Roma Road, Roma', 'Diabetes type 2'),
+        ('patient_thabiso', 'thabiso.matsoso@outlook.com', 'Patient789!', 'patient', 'Thabiso', 'Matsoso', '26650890123', None, 1, 'approved', now,
+         '1978-03-22', 'male', 'B+', 'Sulfa drugs, Shellfish', '26650345678', '789 Teyateyaneng Street, TY', 'High cholesterol')
     ]
     
-    for patient_data in patients_data:
-        # Create user
-        user = {
-            'id': user_id_counter,
-            'username': patient_data['username'],
-            'email': patient_data['email'],
-            'password': patient_data['password'],
-            'role': 'patient',
-            'first_name': patient_data['first_name'],
-            'last_name': patient_data['last_name'],
-            'phone': patient_data['phone'],
-            'is_active': True,
-            'approval_status': APPROVED,
-            'created_at': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        }
-        users.append(user)
+    for patient in patients_data:
+        cursor.execute('''
+            INSERT INTO users (username, email, password, role, first_name, last_name, phone, specialization, is_active, approval_status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (patient[0], patient[1], patient[2], patient[3], patient[4], patient[5], patient[6], patient[7], patient[8], patient[9], patient[10]))
         
-        # Create patient record
-        patient = {
-            'id': patient_id_counter,
-            'user_id': user_id_counter,
-            'date_of_birth': patient_data['date_of_birth'],
-            'gender': patient_data['gender'],
-            'blood_type': patient_data['blood_type'],
-            'allergies': patient_data['allergies'],
-            'emergency_contact': patient_data['emergency_contact'],
-            'address': patient_data['address'],
-            'medical_history': patient_data['medical_history']
-        }
-        patients.append(patient)
+        user_id = cursor.lastrowid
         
-        user_id_counter += 1
-        patient_id_counter += 1
-    
-    # ==================== SAMPLE APPOINTMENTS ====================
-    sample_appointments = [
-        {
-            'patient_id': 1,
-            'doctor_id': 3,  # Dr. Thabo
-            'appointment_date': (datetime.datetime.now() + datetime.timedelta(days=2)).strftime('%Y-%m-%d 10:00:00'),
-            'status': 'scheduled',
-            'reason': 'Regular checkup',
-            'notes': 'Blood pressure monitoring needed'
-        },
-        {
-            'patient_id': 2,
-            'doctor_id': 4,  # Dr. Masechaba
-            'appointment_date': (datetime.datetime.now() + datetime.timedelta(days=1)).strftime('%Y-%m-%d 14:30:00'),
-            'status': 'approved',
-            'reason': 'Pediatric consultation',
-            'notes': 'Child vaccination follow-up'
-        },
-        {
-            'patient_id': 3,
-            'doctor_id': 5,  # Dr. Sefako
-            'appointment_date': (datetime.datetime.now() + datetime.timedelta(days=3)).strftime('%Y-%m-%d 09:15:00'),
-            'status': 'completed',
-            'reason': 'Cardiac evaluation',
-            'notes': 'ECG results review'
-        }
-    ]
-    
-    for appt in sample_appointments:
-        appointment = {
-            'id': appointment_id_counter,
-            'patient_id': appt['patient_id'],
-            'doctor_id': appt['doctor_id'],
-            'appointment_date': appt['appointment_date'],
-            'status': appt['status'],
-            'reason': appt['reason'],
-            'notes': appt['notes'],
-            'created_at': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        }
-        appointments.append(appointment)
-        appointment_id_counter += 1
-    
-    # ==================== SAMPLE MEDICAL RECORDS ====================
-    sample_records = [
-        {
-            'patient_user_id': 7,  # Tlali
-            'doctor_id': 3,
-            'record_data': {
-                'record_type': 'consultation',
-                'title': 'Initial Consultation',
-                'description': 'Patient presented with high blood pressure and shortness of breath.',
-                'diagnosis': 'Hypertension Stage 2',
-                'symptoms': 'Headache, dizziness, fatigue'
-            }
-        },
-        {
-            'patient_user_id': 8,  # Lerato
-            'doctor_id': 4,
-            'record_data': {
-                'record_type': 'prescription',
-                'title': 'Diabetes Management',
-                'description': 'Prescribed medication for diabetes management.',
-                'diagnosis': 'Type 2 Diabetes',
-                'symptoms': 'Increased thirst, frequent urination',
-                'medication_name': 'Metformin',
-                'dosage': '500mg',
-                'frequency': 'Twice daily',
-                'duration': '30 days',
-                'instructions': 'Take with meals'
-            }
-        }
-    ]
-    
-    for record in sample_records:
-        add_medical_record(
-            record['patient_user_id'],
-            record['doctor_id'],
-            record['record_data']
-        )
-    
-    # ==================== SAMPLE CONSENTS ====================
-    sample_consents = [
-        {
-            'patient_user_id': 7,
-            'consent_data': {
-                'consent_type': 'data_processing',
-                'consent_given': True,
-                'purpose': 'Medical treatment and record keeping',
-                'expiration_date': '2025-12-31',
-                'recorded_by': 1  # admin
-            }
-        },
-        {
-            'patient_user_id': 8,
-            'consent_data': {
-                'consent_type': 'treatment',
-                'consent_given': True,
-                'purpose': 'Diabetes treatment and medication',
-                'expiration_date': None,
-                'recorded_by': 1
-            }
-        }
-    ]
-    
-    for consent in sample_consents:
-        add_consent_record(
-            consent['patient_user_id'],
-            consent['consent_data']
-        )
+        # Insert patient details
+        cursor.execute('''
+            INSERT INTO patients (user_id, date_of_birth, gender, blood_type, allergies, emergency_contact, address, medical_history)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (user_id, patient[11], patient[12], patient[13], patient[14], patient[15], patient[16], patient[17]))
     
     # ==================== SAMPLE PENDING APPROVALS ====================
-    sample_pending = [
-        {
-            'id': user_id_counter,
-            'username': 'dr_pending',
-            'email': 'dr.pending@example.com',
-            'password': 'DoctorPending123!',
-            'role': 'doctor',
-            'first_name': 'Pending',
-            'last_name': 'Doctor',
-            'phone': '26650901234',
-            'specialization': 'Neurology',
-            'is_active': False,
-            'approval_status': PENDING,
-            'created_at': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        },
-        {
-            'id': user_id_counter + 1,
-            'username': 'nurse_pending',
-            'email': 'nurse.pending@example.com',
-            'password': 'NursePending123!',
-            'role': 'nurse',
-            'first_name': 'Pending',
-            'last_name': 'Nurse',
-            'phone': '26650912345',
-            'is_active': False,
-            'approval_status': PENDING,
-            'created_at': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        },
-        {
-            'id': user_id_counter + 2,
-            'username': 'patient_pending',
-            'email': 'patient.pending@example.com',
-            'password': 'PatientPending123!',
-            'role': 'patient',
-            'first_name': 'Pending',
-            'last_name': 'Patient',
-            'phone': '26650923456',
-            'date_of_birth': '1990-01-01',
-            'gender': 'male',
-            'is_active': False,
-            'approval_status': PENDING,
-            'created_at': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        }
+    pending_users = [
+        ('dr_pending', 'dr.pending@example.com', 'DoctorPending123!', 'doctor', 'Pending', 'Doctor', '26650901234', 'Neurology', 0, 'pending', now),
+        ('nurse_pending', 'nurse.pending@example.com', 'NursePending123!', 'nurse', 'Pending', 'Nurse', '26650912345', None, 0, 'pending', now),
+        ('patient_pending', 'patient.pending@example.com', 'PatientPending123!', 'patient', 'Pending', 'Patient', '26650923456', None, 0, 'pending', now)
     ]
     
-    for pending in sample_pending:
-        users.append(pending)
-        pending_approvals.append(pending['id'])
-        user_id_counter += 1
+    for pending in pending_users:
+        cursor.execute('''
+            INSERT INTO users (username, email, password, role, first_name, last_name, phone, specialization, is_active, approval_status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', pending)
     
-    print(" Data initialized successfully!")
-    print(f" Users: {len(users)} total")
-    print(f" Admins: {len([u for u in users if u['role'] == 'admin'])}")
-    print(f" Doctors: {len([u for u in users if u['role'] == 'doctor' and u['approval_status'] == APPROVED])} (approved)")
-    print(f" Nurses: {len([u for u in users if u['role'] == 'nurse' and u['approval_status'] == APPROVED])} (approved)")
-    print(f" Patients: {len([u for u in users if u['role'] == 'patient' and u['approval_status'] == APPROVED])} (approved)")
-    print(f" Pending Approvals: {len(pending_approvals)}")
-    print(f" Appointments: {len(appointments)}")
-    print(f" Medical Records: {len(medical_records)}")
-    print(f" Consent Records: {len(consent_records)}")
+    # ==================== SAMPLE APPOINTMENTS ====================
+    cursor.execute("SELECT id FROM patients")
+    patient_rows = cursor.fetchall()
+    cursor.execute("SELECT id FROM users WHERE role = 'doctor' AND approval_status = 'approved'")
+    doctor_rows = cursor.fetchall()
     
-    return True
+    if patient_rows and doctor_rows and len(patient_rows) > 0 and len(doctor_rows) > 0:
+        sample_appointments = [
+            (patient_rows[0]['id'], doctor_rows[0]['id'], (datetime.datetime.now() + datetime.timedelta(days=2)).strftime('%Y-%m-%d 10:00:00'), 'scheduled', 'Regular checkup', 'Blood pressure monitoring', now),
+            (patient_rows[1]['id'] if len(patient_rows) > 1 else patient_rows[0]['id'], 
+             doctor_rows[1]['id'] if len(doctor_rows) > 1 else doctor_rows[0]['id'], 
+             (datetime.datetime.now() + datetime.timedelta(days=1)).strftime('%Y-%m-%d 14:30:00'), 'approved', 'Pediatric consultation', 'Child vaccination follow-up', now)
+        ]
+        
+        for appt in sample_appointments:
+            cursor.execute('''
+                INSERT INTO appointments (patient_id, doctor_id, appointment_date, status, reason, notes, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            ''', appt)
+    
+    conn.commit()
+    conn.close()
+    print(" Sample data inserted successfully")
 
-# ==================== USER REGISTRATION ====================
+# ==================== PASSWORD VALIDATION ====================
+def validate_password(password):
+    """Validate password strength"""
+    if len(password) < 8:
+        return False, "Password must be at least 8 characters long"
+    if not re.search(r'[A-Z]', password):
+        return False, "Password must contain at least one uppercase letter"
+    if not re.search(r'[a-z]', password):
+        return False, "Password must contain at least one lowercase letter"
+    if not re.search(r'\d', password):
+        return False, "Password must contain at least one digit"
+    if not re.search(r'[!@#$%^&*(),.?":{}|<>]', password):
+        return False, "Password must contain at least one special character"
+    return True, "Password is valid"
+
+# ==================== USER FUNCTIONS ====================
 def register_user(username, email, password, role, first_name, last_name, phone, additional_data=None):
-    """Register a new user - sets approval_status to PENDING"""
+    """Register a new user"""
+    conn = get_db()
+    cursor = conn.cursor()
     
-    # Check if username already exists
-    for user in users:
-        if user['username'] == username:
-            return False, "Username already exists"
+    # Check if username exists
+    cursor.execute("SELECT id FROM users WHERE username = ?", (username,))
+    if cursor.fetchone():
+        conn.close()
+        return False, "Username already exists"
     
-    # Check if email already exists
-    for user in users:
-        if user['email'] == email:
-            return False, "Email already registered"
+    # Check if email exists
+    cursor.execute("SELECT id FROM users WHERE email = ?", (email,))
+    if cursor.fetchone():
+        conn.close()
+        return False, "Email already registered"
     
     # Validate password
     is_valid, message = validate_password(password)
     if not is_valid:
+        conn.close()
         return False, message
     
-    # Create new user ID
-    user_id = max([u['id'] for u in users]) + 1 if users else 1
+    now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     
-    # Create new user with pending approval status
-    new_user = {
-        'id': user_id,
-        'username': username,
-        'email': email,
-        'password': password,
-        'role': role,
-        'first_name': first_name,
-        'last_name': last_name,
-        'phone': phone,
-        'is_active': False,
-        'approval_status': PENDING,
-        'created_at': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    }
+    # Insert user
+    specialization = None
+    if role == 'doctor' and additional_data and 'specialization' in additional_data:
+        specialization = additional_data['specialization']
     
-    # Add role-specific fields
-    if role == 'doctor' and additional_data:
-        new_user['specialization'] = additional_data.get('specialization', 'General Medicine')
-    elif role == 'patient' and additional_data:
-        # Create patient record
-        patient_id = max([p['id'] for p in patients]) + 1 if patients else 1
-        patients.append({
-            'id': patient_id,
-            'user_id': user_id,
-            'date_of_birth': additional_data.get('date_of_birth', '1990-01-01'),
-            'gender': additional_data.get('gender', 'male'),
-            'blood_type': additional_data.get('blood_type', 'Unknown'),
-            'allergies': additional_data.get('allergies', 'None'),
-            'emergency_contact': additional_data.get('emergency_contact', ''),
-            'address': additional_data.get('address', ''),
-            'medical_history': additional_data.get('medical_history', '')
-        })
+    cursor.execute('''
+        INSERT INTO users (username, email, password, role, first_name, last_name, phone, specialization, is_active, approval_status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ''', (username, email, password, role, first_name, last_name, phone, specialization, 0, 'pending', now))
     
-    users.append(new_user)
-    pending_approvals.append(user_id)
+    user_id = cursor.lastrowid
     
-    return True, "Registration successful. Your account is pending admin approval. You will be able to login once approved."
-
-# ==================== PASSWORD AUTHENTICATION ====================
-def check_user_password(username, password):
-    """Check user password against stored password"""
-    user = find_user_by_username(username)
-    if user and user['password'] == password:
-        return True
-    return False
+    # Insert patient details if role is patient
+    if role == 'patient' and additional_data:
+        cursor.execute('''
+            INSERT INTO patients (user_id, date_of_birth, gender, blood_type, allergies, emergency_contact, address, medical_history)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (user_id, 
+              additional_data.get('date_of_birth', '') if additional_data else '',
+              additional_data.get('gender', '') if additional_data else '',
+              additional_data.get('blood_type', '') if additional_data else '',
+              additional_data.get('allergies', '') if additional_data else '',
+              additional_data.get('emergency_contact', '') if additional_data else '',
+              additional_data.get('address', '') if additional_data else '',
+              additional_data.get('medical_history', '') if additional_data else ''))
+    
+    conn.commit()
+    conn.close()
+    return True, "Registration successful. Your account is pending admin approval."
 
 def find_user_by_username(username):
-    """Find user by username - only return if approved"""
-    for user in users:
-        if user['username'] == username:
-            return user
-    return None
+    """Find user by username"""
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM users WHERE username = ?", (username,))
+    user = cursor.fetchone()
+    conn.close()
+    return user
 
 def find_user_by_id(user_id):
     """Find user by ID"""
-    for user in users:
-        if user['id'] == user_id:
-            return user
-    return None
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM users WHERE id = ?", (user_id,))
+    user = cursor.fetchone()
+    conn.close()
+    return user
 
 def find_patient_by_user_id(user_id):
     """Find patient record by user ID"""
-    for patient in patients:
-        if patient['user_id'] == user_id:
-            return patient
-    return None
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM patients WHERE user_id = ?", (user_id,))
+    patient = cursor.fetchone()
+    conn.close()
+    return patient
 
-def find_patient_by_id(patient_id):
-    """Find patient record by patient ID"""
+def get_pending_users():
+    """Get all pending users"""
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM users WHERE approval_status = 'pending' ORDER BY created_at DESC")
+    users = cursor.fetchall()
+    conn.close()
+    return users
+
+def approve_user(user_id):
+    """Approve a user"""
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("UPDATE users SET approval_status = 'approved', is_active = 1 WHERE id = ? AND approval_status = 'pending'", (user_id,))
+    conn.commit()
+    affected = cursor.rowcount
+    conn.close()
+    return affected > 0
+
+def reject_user(user_id):
+    """Reject a user"""
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("UPDATE users SET approval_status = 'rejected', is_active = 0 WHERE id = ? AND approval_status = 'pending'", (user_id,))
+    conn.commit()
+    affected = cursor.rowcount
+    conn.close()
+    return affected > 0
+
+def delete_user(user_id):
+    """Delete a user"""
+    conn = get_db()
+    cursor = conn.cursor()
+    
+    # Check if user is admin
+    cursor.execute("SELECT role FROM users WHERE id = ?", (user_id,))
+    user = cursor.fetchone()
+    if user and user['role'] == 'admin':
+        conn.close()
+        return False
+    
+    cursor.execute("DELETE FROM users WHERE id = ?", (user_id,))
+    conn.commit()
+    affected = cursor.rowcount
+    conn.close()
+    return affected > 0
+
+def record_login(user_id):
+    """Record user login"""
+    now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("UPDATE users SET last_login = ?, login_count = login_count + 1 WHERE id = ?", (now, user_id))
+    conn.commit()
+    conn.close()
+
+def get_all_users():
+    """Get all users for admin"""
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM users ORDER BY role, username")
+    users = cursor.fetchall()
+    conn.close()
+    return users
+
+def get_doctor_users():
+    """Get all approved doctors"""
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM users WHERE role = 'doctor' AND approval_status = 'approved' ORDER BY first_name")
+    doctors = cursor.fetchall()
+    conn.close()
+    return doctors
+
+def get_all_patients():
+    """Get all patients with details"""
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute('''
+        SELECT u.id as user_id, u.first_name, u.last_name, u.email, u.phone,
+               p.id as patient_id, p.date_of_birth, p.gender, p.blood_type, p.allergies,
+               p.emergency_contact, p.address, p.medical_history
+        FROM users u
+        JOIN patients p ON u.id = p.user_id
+        WHERE u.role = 'patient' AND u.approval_status = 'approved'
+        ORDER BY u.first_name
+    ''')
+    patients = cursor.fetchall()
+    conn.close()
+    
+    # Convert to list of dicts for easier template access
+    result = []
     for patient in patients:
-        if patient['id'] == patient_id:
-            return patient
-    return None
+        result.append(dict(patient))
+    return result
 
 def get_patient_appointments(patient_id):
     """Get appointments for a specific patient"""
-    patient_appointments = []
-    for appointment in appointments:
-        if appointment['patient_id'] == patient_id:
-            # Get patient and doctor names
-            patient = find_patient_by_id(appointment['patient_id'])
-            doctor = find_user_by_id(appointment['doctor_id'])
-            
-            if patient and doctor:
-                patient_user = find_user_by_id(patient['user_id'])
-                appointment_copy = appointment.copy()
-                appointment_copy['patient_name'] = f"{patient_user['first_name']} {patient_user['last_name']}"
-                appointment_copy['doctor_name'] = f"{doctor['first_name']} {doctor['last_name']}"
-                patient_appointments.append(appointment_copy)
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute('''
+        SELECT a.*, 
+               d.first_name as doctor_first, d.last_name as doctor_last,
+               p.user_id as patient_user_id
+        FROM appointments a
+        JOIN users d ON a.doctor_id = d.id
+        JOIN patients p ON a.patient_id = p.id
+        WHERE a.patient_id = ?
+        ORDER BY a.appointment_date DESC
+    ''', (patient_id,))
+    appointments = cursor.fetchall()
+    conn.close()
     
-    return patient_appointments
+    result = []
+    for appt in appointments:
+        appt_dict = dict(appt)
+        appt_dict['doctor_name'] = f"Dr. {appt_dict['doctor_first']} {appt_dict['doctor_last']}"
+        result.append(appt_dict)
+    return result
 
 def get_all_appointments():
     """Get all appointments with names"""
-    all_appointments = []
-    for appointment in appointments:
-        patient = find_patient_by_id(appointment['patient_id'])
-        doctor = find_user_by_id(appointment['doctor_id'])
-        
-        if patient and doctor:
-            patient_user = find_user_by_id(patient['user_id'])
-            appointment_copy = appointment.copy()
-            appointment_copy['patient_name'] = f"{patient_user['first_name']} {patient_user['last_name']}"
-            appointment_copy['doctor_name'] = f"{doctor['first_name']} {doctor['last_name']}"
-            all_appointments.append(appointment_copy)
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute('''
+        SELECT a.*, 
+               d.first_name as doctor_first, d.last_name as doctor_last,
+               pat.first_name as patient_first, pat.last_name as patient_last,
+               p.id as patient_id
+        FROM appointments a
+        JOIN users d ON a.doctor_id = d.id
+        JOIN patients p ON a.patient_id = p.id
+        JOIN users pat ON p.user_id = pat.id
+        ORDER BY a.appointment_date DESC
+    ''')
+    appointments = cursor.fetchall()
+    conn.close()
     
-    return all_appointments
+    result = []
+    for appt in appointments:
+        appt_dict = dict(appt)
+        appt_dict['doctor_name'] = f"Dr. {appt_dict['doctor_first']} {appt_dict['doctor_last']}"
+        appt_dict['patient_name'] = f"{appt_dict['patient_first']} {appt_dict['patient_last']}"
+        result.append(appt_dict)
+    return result
 
-def get_all_patients():
-    """Get all patients with user details (approved only)"""
-    all_patients = []
-    for patient in patients:
-        user = find_user_by_id(patient['user_id'])
-        if user and user['approval_status'] == APPROVED:
-            patient_copy = patient.copy()
-            patient_copy['first_name'] = user['first_name']
-            patient_copy['last_name'] = user['last_name']
-            patient_copy['email'] = user['email']
-            patient_copy['phone'] = user.get('phone', 'N/A')
-            all_patients.append(patient_copy)
+def add_appointment(patient_id, doctor_id, appointment_datetime, reason, notes):
+    """Add a new appointment"""
+    conn = get_db()
+    cursor = conn.cursor()
+    now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     
-    return all_patients
+    cursor.execute('''
+        INSERT INTO appointments (patient_id, doctor_id, appointment_date, status, reason, notes, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    ''', (patient_id, doctor_id, appointment_datetime, 'scheduled', reason, notes, now))
+    
+    conn.commit()
+    appointment_id = cursor.lastrowid
+    conn.close()
+    return appointment_id
 
-def get_patient_users():
-    """Get all patient users (approved only)"""
-    patient_users = []
-    for user in users:
-        if user['role'] == 'patient' and user['approval_status'] == APPROVED:
-            patient_users.append(user)
-    return patient_users
-
-def get_doctor_users():
-    """Get all doctor users (approved only)"""
-    doctor_users = []
-    for user in users:
-        if user['role'] == 'doctor' and user['approval_status'] == APPROVED:
-            doctor_users.append(user)
-    return doctor_users
+def update_appointment_status(appointment_id, status):
+    """Update appointment status"""
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("UPDATE appointments SET status = ? WHERE id = ?", (status, appointment_id))
+    conn.commit()
+    affected = cursor.rowcount
+    conn.close()
+    return affected > 0
 
 def add_medical_record(patient_user_id, doctor_id, record_data):
     """Add a new medical record"""
-    medical_record_id = len(medical_records) + 1
+    conn = get_db()
+    cursor = conn.cursor()
     
     # Find patient
-    patient = find_patient_by_user_id(patient_user_id)
+    cursor.execute("SELECT id FROM patients WHERE user_id = ?", (patient_user_id,))
+    patient = cursor.fetchone()
     if not patient:
+        conn.close()
         return None
     
-    record = {
-        'id': medical_record_id,
-        'patient_id': patient['id'],
-        'doctor_id': doctor_id,
-        'record_type': record_data.get('record_type', 'consultation'),
-        'title': record_data.get('title', ''),
-        'description': record_data.get('description', ''),
-        'diagnosis': record_data.get('diagnosis', ''),
-        'symptoms': record_data.get('symptoms', ''),
-        'created_at': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    }
+    now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     
-    medical_records.append(record)
+    cursor.execute('''
+        INSERT INTO medical_records (patient_id, doctor_id, record_type, title, description, diagnosis, symptoms, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ''', (patient['id'], doctor_id, 
+          record_data.get('record_type', 'consultation'),
+          record_data.get('title', ''),
+          record_data.get('description', ''),
+          record_data.get('diagnosis', ''),
+          record_data.get('symptoms', ''),
+          now))
+    
+    record_id = cursor.lastrowid
     
     # If it's a prescription, also add to prescriptions
-    if record_data.get('record_type') == 'prescription':
-        prescription_id = len(prescriptions) + 1
-        prescriptions.append({
-            'id': prescription_id,
-            'medical_record_id': medical_record_id,
-            'medication_name': record_data.get('medication_name', ''),
-            'dosage': record_data.get('dosage', ''),
-            'frequency': record_data.get('frequency', ''),
-            'duration': record_data.get('duration', ''),
-            'instructions': record_data.get('instructions', ''),
-            'prescribed_date': datetime.datetime.now().strftime('%Y-%m-%d'),
-            'status': 'active'
-        })
+    if record_data.get('record_type') == 'prescription' and record_data.get('medication_name'):
+        cursor.execute('''
+            INSERT INTO prescriptions (medical_record_id, medication_name, dosage, frequency, duration, instructions, prescribed_date, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (record_id,
+              record_data.get('medication_name', ''),
+              record_data.get('dosage', ''),
+              record_data.get('frequency', ''),
+              record_data.get('duration', ''),
+              record_data.get('instructions', ''),
+              datetime.datetime.now().strftime('%Y-%m-%d'),
+              'active'))
     
-    return medical_record_id
+    conn.commit()
+    conn.close()
+    return record_id
 
 def add_consent_record(patient_user_id, consent_data):
     """Add a new consent record"""
-    consent_id = len(consent_records) + 1
+    conn = get_db()
+    cursor = conn.cursor()
     
     # Find patient
-    patient = find_patient_by_user_id(patient_user_id)
+    cursor.execute("SELECT id FROM patients WHERE user_id = ?", (patient_user_id,))
+    patient = cursor.fetchone()
     if not patient:
+        conn.close()
         return None
     
-    record = {
-        'id': consent_id,
-        'patient_id': patient['id'],
-        'consent_type': consent_data.get('consent_type', 'data_processing'),
-        'consent_given': consent_data.get('consent_given', True),
-        'purpose': consent_data.get('purpose', ''),
-        'expiration_date': consent_data.get('expiration_date'),
-        'recorded_by': consent_data.get('recorded_by'),
-        'created_at': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    }
+    now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     
-    consent_records.append(record)
+    cursor.execute('''
+        INSERT INTO consent_records (patient_id, consent_type, consent_given, purpose, expiration_date, recorded_by, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    ''', (patient['id'],
+          consent_data.get('consent_type', 'data_processing'),
+          1 if consent_data.get('consent_given', True) else 0,
+          consent_data.get('purpose', ''),
+          consent_data.get('expiration_date'),
+          consent_data.get('recorded_by'),
+          now))
+    
+    conn.commit()
+    consent_id = cursor.lastrowid
+    conn.close()
     return consent_id
 
 def get_patient_consents(patient_user_id):
     """Get consent records for a patient"""
-    patient = find_patient_by_user_id(patient_user_id)
+    conn = get_db()
+    cursor = conn.cursor()
+    
+    cursor.execute("SELECT id FROM patients WHERE user_id = ?", (patient_user_id,))
+    patient = cursor.fetchone()
     if not patient:
+        conn.close()
         return []
     
-    patient_consents = []
-    for consent in consent_records:
-        if consent['patient_id'] == patient['id']:
-            # Get patient name
-            user = find_user_by_id(patient['user_id'])
-            if user:
-                consent_copy = consent.copy()
-                consent_copy['patient_name'] = f"{user['first_name']} {user['last_name']}"
-                patient_consents.append(consent_copy)
+    cursor.execute('''
+        SELECT c.*, u.first_name as recorded_by_first, u.last_name as recorded_by_last
+        FROM consent_records c
+        JOIN users u ON c.recorded_by = u.id
+        WHERE c.patient_id = ?
+        ORDER BY c.created_at DESC
+    ''', (patient['id'],))
     
-    return patient_consents
-
-def get_all_consents():
-    """Get all consent records with names"""
-    all_consents = []
-    for consent in consent_records:
-        patient = find_patient_by_id(consent['patient_id'])
-        if patient:
-            user = find_user_by_id(patient['user_id'])
-            if user:
-                consent_copy = consent.copy()
-                consent_copy['patient_name'] = f"{user['first_name']} {user['last_name']}"
-                all_consents.append(consent_copy)
-    
-    return all_consents
-
-def get_pending_users():
-    """Get all users pending approval"""
-    pending = []
-    for user_id in pending_approvals:
-        user = find_user_by_id(user_id)
-        if user:
-            pending.append(user)
-    return pending
-
-def approve_user(user_id):
-    """Approve a pending user"""
-    global pending_approvals
-    user = find_user_by_id(user_id)
-    if user and user['approval_status'] == PENDING:
-        user['approval_status'] = APPROVED
-        user['is_active'] = True
-        if user_id in pending_approvals:
-            pending_approvals.remove(user_id)
-        return True
-    return False
-
-def reject_user(user_id):
-    """Reject a pending user"""
-    global pending_approvals, users
-    user = find_user_by_id(user_id)
-    if user and user['approval_status'] == PENDING:
-        user['approval_status'] = REJECTED
-        user['is_active'] = False
-        if user_id in pending_approvals:
-            pending_approvals.remove(user_id)
-        return True
-    return False
-
-def delete_user(user_id):
-    """Delete a user (admin only)"""
-    global users, pending_approvals, patients
-    for i, user in enumerate(users):
-        if user['id'] == user_id:
-            # Remove from pending if present
-            if user_id in pending_approvals:
-                pending_approvals.remove(user_id)
-            
-            # Remove patient record if patient
-            if user['role'] == 'patient':
-                patients[:] = [p for p in patients if p['user_id'] != user_id]
-            
-            # Remove user
-            users.pop(i)
-            return True
-    return False
+    consents = cursor.fetchall()
+    conn.close()
+    return [dict(consent) for consent in consents]
 
 def get_login_history():
-    """Get login history (simulated)"""
-    login_history = []
-    for user in users:
-        if user['approval_status'] == APPROVED:
-            login_history.append({
-                'user_id': user['id'],
-                'username': user['username'],
-                'full_name': f"{user['first_name']} {user['last_name']}",
-                'role': user['role'],
-                'last_login': user.get('last_login', 'Never'),
-                'login_count': user.get('login_count', 0)
-            })
-    return login_history
-
-def record_login(user_id):
-    """Record user login"""
-    user = find_user_by_id(user_id)
-    if user:
-        user['last_login'] = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        user['login_count'] = user.get('login_count', 0) + 1
-
-# ==================== ENCRYPTION FUNCTIONS ====================
-def encrypt_data(plaintext, key):
-    """Encrypt sensitive data using AES"""
-    iv = os.urandom(16)
-    cipher = Cipher(algorithms.AES(key), modes.CBC(iv), backend=default_backend())
-    encryptor = cipher.encryptor()
-    
-    padder = padding.PKCS7(128).padder()
-    padded_data = padder.update(plaintext.encode()) + padder.finalize()
-    
-    encrypted = encryptor.update(padded_data) + encryptor.finalize()
-    return base64.b64encode(encrypted).decode('utf-8'), iv
-
-def decrypt_data(encrypted_data, iv, key):
-    """Decrypt sensitive data using AES"""
-    encrypted_bytes = base64.b64decode(encrypted_data)
-    cipher = Cipher(algorithms.AES(key), modes.CBC(iv), backend=default_backend())
-    decryptor = cipher.decryptor()
-    
-    decrypted_padded = decryptor.update(encrypted_bytes) + decryptor.finalize()
-    unpadder = padding.PKCS7(128).unpadder()
-    decrypted = unpadder.update(decrypted_padded) + unpadder.finalize()
-    
-    return decrypted.decode('utf-8')
+    """Get login history"""
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute('''
+        SELECT id, username, first_name, last_name, role, last_login, login_count
+        FROM users
+        WHERE approval_status = 'approved'
+        ORDER BY last_login DESC NULLS LAST
+    ''')
+    history = cursor.fetchall()
+    conn.close()
+    return [dict(h) for h in history]
 
 # ==================== HTML TEMPLATES ====================
 
@@ -821,21 +638,26 @@ def render_page(content, title="Secure Health Data Management"):
         <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
         <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
         <style>
-            .sidebar {{ min-height: calc(100vh - 56px); background-color: #f8f9fa; }}
+            body {{ background-color: #f8f9fa; }}
+            .sidebar {{ min-height: calc(100vh - 56px); background-color: #343a40; }}
+            .sidebar .list-group-item {{ background-color: transparent; color: #fff; border: none; }}
+            .sidebar .list-group-item:hover {{ background-color: #495057; }}
+            .sidebar .list-group-item i {{ margin-right: 10px; }}
             .main-content {{ padding: 20px; }}
             .navbar-brand {{ font-weight: bold; }}
-            .status-pending {{ background-color: #fff3cd; color: #856404; }}
-            .status-approved {{ background-color: #d1edff; color: #004085; }}
-            .status-completed {{ background-color: #d4edda; color: #155724; }}
-            .status-cancelled {{ background-color: #f8d7da; color: #721c24; }}
-            .status-scheduled {{ background-color: #d1ecf1; color: #0c5460; }}
+            .status-pending {{ background-color: #fff3cd; color: #856404; padding: 5px 10px; border-radius: 20px; }}
+            .status-approved {{ background-color: #d1edff; color: #004085; padding: 5px 10px; border-radius: 20px; }}
+            .status-completed {{ background-color: #d4edda; color: #155724; padding: 5px 10px; border-radius: 20px; }}
+            .status-cancelled {{ background-color: #f8d7da; color: #721c24; padding: 5px 10px; border-radius: 20px; }}
+            .status-scheduled {{ background-color: #d1ecf1; color: #0c5460; padding: 5px 10px; border-radius: 20px; }}
             .pending-badge {{ background-color: #ffc107; color: #000; padding: 5px 10px; border-radius: 5px; }}
             .approved-badge {{ background-color: #28a745; color: #fff; padding: 5px 10px; border-radius: 5px; }}
             .rejected-badge {{ background-color: #dc3545; color: #fff; padding: 5px 10px; border-radius: 5px; }}
-            .demo-creds {{ background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; border-radius: 10px; display: none; }}
-            .password-rules {{ font-size: 0.85rem; }}
+            .card {{ box-shadow: 0 2px 4px rgba(0,0,0,0.1); }}
+            .table th {{ background-color: #343a40; color: white; }}
+            .password-rules {{ font-size: 0.85rem; list-style-type: none; padding-left: 0; }}
+            .password-rules li {{ margin-bottom: 5px; }}
             .password-strength {{ height: 5px; margin-top: 5px; }}
-            .admin-badge {{ background-color: #6f42c1; color: white; padding: 3px 8px; border-radius: 3px; font-size: 0.8rem; }}
         </style>
     </head>
     <body>
@@ -847,20 +669,32 @@ def render_page(content, title="Secure Health Data Management"):
     
     if session.get('user_id'):
         user = find_user_by_id(session['user_id'])
-        if user and user['approval_status'] == APPROVED:
+        if user and user['approval_status'] == 'approved':
             base_template += '''
-                    <span class="navbar-text me-3">Welcome, {0} ({1})</span>
-                    <a class="nav-link" href="/logout">Logout</a>
+                    <span class="navbar-text me-3">
+                        <i class="fas fa-user-circle"></i> Welcome, {0} ({1})
+                    </span>
+                    <a class="nav-link" href="/logout">
+                        <i class="fas fa-sign-out-alt"></i> Logout
+                    </a>
             '''.format(session.get('name', 'User'), session.get('role', 'user'))
         else:
             base_template += '''
-                    <span class="navbar-text me-3">Welcome, {0}</span>
-                    <a class="nav-link" href="/logout">Logout</a>
+                    <span class="navbar-text me-3">
+                        <i class="fas fa-user-circle"></i> Welcome, {0}
+                    </span>
+                    <a class="nav-link" href="/logout">
+                        <i class="fas fa-sign-out-alt"></i> Logout
+                    </a>
             '''.format(session.get('name', 'User'))
     else:
         base_template += '''
-                    <a class="nav-link" href="/login">Login</a>
-                    <a class="nav-link" href="/register">Register</a>
+                    <a class="nav-link" href="/login">
+                        <i class="fas fa-sign-in-alt"></i> Login
+                    </a>
+                    <a class="nav-link" href="/register">
+                        <i class="fas fa-user-plus"></i> Register
+                    </a>
         '''
     
     base_template += '''
@@ -873,35 +707,63 @@ def render_page(content, title="Secure Health Data Management"):
     
     if session.get('user_id'):
         user = find_user_by_id(session['user_id'])
-        if user and user['approval_status'] == APPROVED:
+        if user and user['approval_status'] == 'approved':
             base_template += '''
-                <div class="col-md-2 sidebar p-3">
-                    <div class="list-group">
-                        <a href="/dashboard" class="list-group-item list-group-item-action"><i class="fas fa-tachometer-alt"></i> Dashboard</a>
+                <div class="col-md-2 sidebar p-0">
+                    <div class="list-group list-group-flush">
+                        <a href="/dashboard" class="list-group-item list-group-item-action">
+                            <i class="fas fa-tachometer-alt"></i> Dashboard
+                        </a>
             '''
             if session.get('role') == 'patient':
                 base_template += '''
-                        <a href="/my_appointments" class="list-group-item list-group-item-action"><i class="fas fa-calendar-check"></i> My Appointments</a>
-                        <a href="/book_appointment" class="list-group-item list-group-item-action"><i class="fas fa-calendar-plus"></i> Book Appointment</a>
+                        <a href="/my_appointments" class="list-group-item list-group-item-action">
+                            <i class="fas fa-calendar-check"></i> My Appointments
+                        </a>
+                        <a href="/book_appointment" class="list-group-item list-group-item-action">
+                            <i class="fas fa-calendar-plus"></i> Book Appointment
+                        </a>
                 '''
             elif session.get('role') in ['doctor', 'nurse']:
                 base_template += '''
-                        <a href="/patients" class="list-group-item list-group-item-action"><i class="fas fa-users"></i> Patients</a>
-                        <a href="/appointments" class="list-group-item list-group-item-action"><i class="fas fa-calendar-alt"></i> Appointments</a>
-                        <a href="/add_medical_record" class="list-group-item list-group-item-action"><i class="fas fa-file-medical"></i> Add Record</a>
+                        <a href="/patients" class="list-group-item list-group-item-action">
+                            <i class="fas fa-users"></i> Patients
+                        </a>
+                        <a href="/appointments" class="list-group-item list-group-item-action">
+                            <i class="fas fa-calendar-alt"></i> Appointments
+                        </a>
+                        <a href="/add_medical_record" class="list-group-item list-group-item-action">
+                            <i class="fas fa-file-medical"></i> Add Record
+                        </a>
                 '''
             elif session.get('role') == 'admin':
                 base_template += '''
-                        <a href="/admin/dashboard" class="list-group-item list-group-item-action"><i class="fas fa-user-shield"></i> Admin Dashboard</a>
-                        <a href="/admin/pending" class="list-group-item list-group-item-action"><i class="fas fa-clock"></i> Pending Approvals</a>
-                        <a href="/admin/users" class="list-group-item list-group-item-action"><i class="fas fa-users-cog"></i> Manage Users</a>
-                        <a href="/admin/login-history" class="list-group-item list-group-item-action"><i class="fas fa-history"></i> Login History</a>
-                        <a href="/patients" class="list-group-item list-group-item-action"><i class="fas fa-users"></i> Patients</a>
-                        <a href="/appointments" class="list-group-item list-group-item-action"><i class="fas fa-calendar-alt"></i> Appointments</a>
-                        <a href="/add_medical_record" class="list-group-item list-group-item-action"><i class="fas fa-file-medical"></i> Add Record</a>
+                        <a href="/admin/dashboard" class="list-group-item list-group-item-action">
+                            <i class="fas fa-user-shield"></i> Admin Dashboard
+                        </a>
+                        <a href="/admin/pending" class="list-group-item list-group-item-action">
+                            <i class="fas fa-clock"></i> Pending Approvals
+                        </a>
+                        <a href="/admin/users" class="list-group-item list-group-item-action">
+                            <i class="fas fa-users-cog"></i> Manage Users
+                        </a>
+                        <a href="/admin/login-history" class="list-group-item list-group-item-action">
+                            <i class="fas fa-history"></i> Login History
+                        </a>
+                        <a href="/patients" class="list-group-item list-group-item-action">
+                            <i class="fas fa-users"></i> Patients
+                        </a>
+                        <a href="/appointments" class="list-group-item list-group-item-action">
+                            <i class="fas fa-calendar-alt"></i> Appointments
+                        </a>
+                        <a href="/add_medical_record" class="list-group-item list-group-item-action">
+                            <i class="fas fa-file-medical"></i> Add Record
+                        </a>
                 '''
             base_template += '''
-                        <a href="/consent" class="list-group-item list-group-item-action"><i class="fas fa-clipboard-check"></i> Consent</a>
+                        <a href="/consent" class="list-group-item list-group-item-action">
+                            <i class="fas fa-clipboard-check"></i> Consent
+                        </a>
                     </div>
                 </div>
                 <div class="col-md-10 main-content">
@@ -921,6 +783,7 @@ def render_page(content, title="Secure Health Data Management"):
                     {% if messages %}
                         {% for category, message in messages %}
                             <div class="alert alert-{{ 'danger' if category == 'error' else 'success' if category == 'success' else 'info' }} alert-dismissible fade show mt-3">
+                                <i class="fas fa-{{ 'exclamation-circle' if category == 'error' else 'check-circle' if category == 'success' else 'info-circle' }}"></i>
                                 {{ message }}
                                 <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
                             </div>
@@ -942,8 +805,6 @@ def render_page(content, title="Secure Health Data Management"):
     
     return base_template
 
-# ==================== PAGE CONTENT TEMPLATES ====================
-
 def get_login_content():
     """Get login content - no admin credentials shown"""
     content = '''
@@ -951,17 +812,25 @@ def get_login_content():
     <div class="col-md-5">
         <div class="card shadow">
             <div class="card-header bg-primary text-white">
-                <h4 class="card-title text-center mb-0"><i class="fas fa-sign-in-alt"></i> Login to SecureHealth Lesotho</h4>
+                <h4 class="card-title text-center mb-0">
+                    <i class="fas fa-sign-in-alt"></i> Login to SecureHealth Lesotho
+                </h4>
             </div>
             <div class="card-body">
                 <form method="POST" action="/login">
                     <div class="mb-3">
-                        <label class="form-label"><i class="fas fa-user"></i> Username</label>
-                        <input type="text" class="form-control" name="username" required placeholder="Enter your username">
+                        <label class="form-label">
+                            <i class="fas fa-user"></i> Username
+                        </label>
+                        <input type="text" class="form-control" name="username" required 
+                               placeholder="Enter your username">
                     </div>
                     <div class="mb-3">
-                        <label class="form-label"><i class="fas fa-lock"></i> Password</label>
-                        <input type="password" class="form-control" name="password" required placeholder="Enter your password">
+                        <label class="form-label">
+                            <i class="fas fa-lock"></i> Password
+                        </label>
+                        <input type="password" class="form-control" name="password" required 
+                               placeholder="Enter your password">
                     </div>
                     <button type="submit" class="btn btn-primary w-100">
                         <i class="fas fa-sign-in-alt"></i> Login
@@ -1001,36 +870,29 @@ def get_register_content():
     <div class="col-md-8">
         <div class="card shadow">
             <div class="card-header bg-success text-white">
-                <h4 class="card-title text-center mb-0"><i class="fas fa-user-plus"></i> Register for SecureHealth Lesotho</h4>
+                <h4 class="card-title text-center mb-0">
+                    <i class="fas fa-user-plus"></i> Register for SecureHealth Lesotho
+                </h4>
             </div>
             <div class="card-body">
                 <form method="POST" action="/register" id="registerForm">
                     <div class="row">
                         <div class="col-md-6">
                             <div class="mb-3">
-                                <label class="form-label"><i class="fas fa-user"></i> First Name *</label>
-                                <input type="text" class="form-control" name="first_name" required placeholder="Enter your first name">
+                                <label class="form-label">
+                                    <i class="fas fa-user"></i> First Name *
+                                </label>
+                                <input type="text" class="form-control" name="first_name" required 
+                                       placeholder="Enter your first name">
                             </div>
                         </div>
                         <div class="col-md-6">
                             <div class="mb-3">
-                                <label class="form-label"><i class="fas fa-user"></i> Last Name *</label>
-                                <input type="text" class="form-control" name="last_name" required placeholder="Enter your last name">
-                            </div>
-                        </div>
-                    </div>
-                    
-                    <div class="row">
-                        <div class="col-md-6">
-                            <div class="mb-3">
-                                <label class="form-label"><i class="fas fa-envelope"></i> Email Address *</label>
-                                <input type="email" class="form-control" name="email" required placeholder="Enter your email address">
-                            </div>
-                        </div>
-                        <div class="col-md-6">
-                            <div class="mb-3">
-                                <label class="form-label"><i class="fas fa-phone"></i> Phone Number *</label>
-                                <input type="tel" class="form-control" name="phone" required placeholder="Enter your phone number">
+                                <label class="form-label">
+                                    <i class="fas fa-user"></i> Last Name *
+                                </label>
+                                <input type="text" class="form-control" name="last_name" required 
+                                       placeholder="Enter your last name">
                             </div>
                         </div>
                     </div>
@@ -1038,14 +900,40 @@ def get_register_content():
                     <div class="row">
                         <div class="col-md-6">
                             <div class="mb-3">
-                                <label class="form-label"><i class="fas fa-user-tag"></i> Username *</label>
-                                <input type="text" class="form-control" name="username" required placeholder="Choose a username">
+                                <label class="form-label">
+                                    <i class="fas fa-envelope"></i> Email Address *
+                                </label>
+                                <input type="email" class="form-control" name="email" required 
+                                       placeholder="Enter your email address">
+                            </div>
+                        </div>
+                        <div class="col-md-6">
+                            <div class="mb-3">
+                                <label class="form-label">
+                                    <i class="fas fa-phone"></i> Phone Number *
+                                </label>
+                                <input type="tel" class="form-control" name="phone" required 
+                                       placeholder="Enter your phone number">
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="row">
+                        <div class="col-md-6">
+                            <div class="mb-3">
+                                <label class="form-label">
+                                    <i class="fas fa-user-tag"></i> Username *
+                                </label>
+                                <input type="text" class="form-control" name="username" required 
+                                       placeholder="Choose a username">
                                 <div class="form-text">Must be unique. This will be your login ID.</div>
                             </div>
                         </div>
                         <div class="col-md-6">
                             <div class="mb-3">
-                                <label class="form-label"><i class="fas fa-users"></i> Account Type *</label>
+                                <label class="form-label">
+                                    <i class="fas fa-users"></i> Account Type *
+                                </label>
                                 <select class="form-select" name="role" required id="roleSelect">
                                     <option value="">Select your role</option>
                                     <option value="patient">Patient</option>
@@ -1060,8 +948,11 @@ def get_register_content():
                     <div id="doctorFields" class="row" style="display: none;">
                         <div class="col-md-12">
                             <div class="mb-3">
-                                <label class="form-label"><i class="fas fa-stethoscope"></i> Specialization</label>
-                                <input type="text" class="form-control" name="specialization" placeholder="Enter your medical specialization">
+                                <label class="form-label">
+                                    <i class="fas fa-stethoscope"></i> Specialization
+                                </label>
+                                <input type="text" class="form-control" name="specialization" 
+                                       placeholder="Enter your medical specialization">
                             </div>
                         </div>
                     </div>
@@ -1070,13 +961,17 @@ def get_register_content():
                     <div id="patientFields" class="row" style="display: none;">
                         <div class="col-md-6">
                             <div class="mb-3">
-                                <label class="form-label"><i class="fas fa-birthday-cake"></i> Date of Birth</label>
+                                <label class="form-label">
+                                    <i class="fas fa-birthday-cake"></i> Date of Birth
+                                </label>
                                 <input type="date" class="form-control" name="date_of_birth">
                             </div>
                         </div>
                         <div class="col-md-6">
                             <div class="mb-3">
-                                <label class="form-label"><i class="fas fa-venus-mars"></i> Gender</label>
+                                <label class="form-label">
+                                    <i class="fas fa-venus-mars"></i> Gender
+                                </label>
                                 <select class="form-select" name="gender">
                                     <option value="">Select gender</option>
                                     <option value="male">Male</option>
@@ -1087,7 +982,9 @@ def get_register_content():
                         </div>
                         <div class="col-md-6">
                             <div class="mb-3">
-                                <label class="form-label"><i class="fas fa-tint"></i> Blood Type</label>
+                                <label class="form-label">
+                                    <i class="fas fa-tint"></i> Blood Type
+                                </label>
                                 <select class="form-select" name="blood_type">
                                     <option value="Unknown">Unknown</option>
                                     <option value="A+">A+</option>
@@ -1103,8 +1000,38 @@ def get_register_content():
                         </div>
                         <div class="col-md-6">
                             <div class="mb-3">
-                                <label class="form-label"><i class="fas fa-allergies"></i> Allergies</label>
-                                <input type="text" class="form-control" name="allergies" placeholder="List any allergies (separate by comma)">
+                                <label class="form-label">
+                                    <i class="fas fa-allergies"></i> Allergies
+                                </label>
+                                <input type="text" class="form-control" name="allergies" 
+                                       placeholder="List any allergies (separate by comma)">
+                            </div>
+                        </div>
+                        <div class="col-md-6">
+                            <div class="mb-3">
+                                <label class="form-label">
+                                    <i class="fas fa-phone-alt"></i> Emergency Contact
+                                </label>
+                                <input type="text" class="form-control" name="emergency_contact" 
+                                       placeholder="Emergency contact number">
+                            </div>
+                        </div>
+                        <div class="col-md-6">
+                            <div class="mb-3">
+                                <label class="form-label">
+                                    <i class="fas fa-map-marker-alt"></i> Address
+                                </label>
+                                <input type="text" class="form-control" name="address" 
+                                       placeholder="Your address">
+                            </div>
+                        </div>
+                        <div class="col-md-12">
+                            <div class="mb-3">
+                                <label class="form-label">
+                                    <i class="fas fa-notes-medical"></i> Medical History
+                                </label>
+                                <textarea class="form-control" name="medical_history" rows="2" 
+                                          placeholder="Brief medical history"></textarea>
                             </div>
                         </div>
                     </div>
@@ -1112,17 +1039,19 @@ def get_register_content():
                     <div class="row">
                         <div class="col-md-6">
                             <div class="mb-3">
-                                <label class="form-label"><i class="fas fa-lock"></i> Password *</label>
+                                <label class="form-label">
+                                    <i class="fas fa-lock"></i> Password *
+                                </label>
                                 <input type="password" class="form-control" name="password" id="password" required 
                                        placeholder="Create a strong password" onkeyup="checkPasswordStrength()">
-                                <div class="password-rules text-muted">
+                                <div class="password-rules text-muted mt-2">
                                     <small>Password must contain:</small>
                                     <ul class="mb-1">
-                                        <li id="rule-length"> At least 8 characters</li>
-                                        <li id="rule-upper"> One uppercase letter</li>
-                                        <li id="rule-lower"> One lowercase letter</li>
-                                        <li id="rule-digit"> One digit</li>
-                                        <li id="rule-special"> One special character</li>
+                                        <li id="rule-length">✓ At least 8 characters</li>
+                                        <li id="rule-upper">✓ One uppercase letter</li>
+                                        <li id="rule-lower">✓ One lowercase letter</li>
+                                        <li id="rule-digit">✓ One digit</li>
+                                        <li id="rule-special">✓ One special character</li>
                                     </ul>
                                 </div>
                                 <div class="password-strength">
@@ -1134,7 +1063,9 @@ def get_register_content():
                         </div>
                         <div class="col-md-6">
                             <div class="mb-3">
-                                <label class="form-label"><i class="fas fa-lock"></i> Confirm Password *</label>
+                                <label class="form-label">
+                                    <i class="fas fa-lock"></i> Confirm Password *
+                                </label>
                                 <input type="password" class="form-control" name="confirm_password" id="confirm_password" required 
                                        placeholder="Confirm your password" onkeyup="checkPasswordMatch()">
                                 <div id="password-match" class="form-text"></div>
@@ -1145,12 +1076,14 @@ def get_register_content():
                     <div class="mb-3 form-check">
                         <input type="checkbox" class="form-check-input" name="terms" id="terms" required>
                         <label class="form-check-label" for="terms">
-                            I agree to the <a href="#" data-bs-toggle="modal" data-bs-target="#termsModal">Terms of Service</a> and <a href="#" data-bs-toggle="modal" data-bs-target="#privacyModal">Privacy Policy</a>
+                            I agree to the <a href="#" data-bs-toggle="modal" data-bs-target="#termsModal">Terms of Service</a> 
+                            and <a href="#" data-bs-toggle="modal" data-bs-target="#privacyModal">Privacy Policy</a>
                         </label>
                     </div>
                     
                     <div class="alert alert-info">
-                        <i class="fas fa-info-circle"></i> After registration, your account will be pending admin approval. You will receive an email once approved.
+                        <i class="fas fa-info-circle"></i> After registration, your account will be pending admin approval. 
+                        You will be able to login once approved.
                     </div>
                     
                     <div class="d-grid gap-2 d-md-flex justify-content-md-between">
@@ -1229,9 +1162,9 @@ document.getElementById('roleSelect').addEventListener('change', function() {
     document.getElementById('patientFields').style.display = 'none';
     
     if (role === 'doctor') {
-        document.getElementById('doctorFields').style.display = 'block';
+        document.getElementById('doctorFields').style.display = 'flex';
     } else if (role === 'patient') {
-        document.getElementById('patientFields').style.display = 'block';
+        document.getElementById('patientFields').style.display = 'flex';
     }
 });
 
@@ -1243,50 +1176,50 @@ function checkPasswordStrength() {
     // Length check
     if (password.length >= 8) {
         strength += 20;
-        document.getElementById('rule-length').innerHTML = ' At least 8 characters';
+        document.getElementById('rule-length').innerHTML = '✓ At least 8 characters';
         document.getElementById('rule-length').style.color = 'green';
     } else {
-        document.getElementById('rule-length').innerHTML = ' At least 8 characters';
+        document.getElementById('rule-length').innerHTML = '✗ At least 8 characters';
         document.getElementById('rule-length').style.color = 'red';
     }
     
     // Upper case check
     if (/[A-Z]/.test(password)) {
         strength += 20;
-        document.getElementById('rule-upper').innerHTML = ' One uppercase letter';
+        document.getElementById('rule-upper').innerHTML = '✓ One uppercase letter';
         document.getElementById('rule-upper').style.color = 'green';
     } else {
-        document.getElementById('rule-upper').innerHTML = ' One uppercase letter';
+        document.getElementById('rule-upper').innerHTML = '✗ One uppercase letter';
         document.getElementById('rule-upper').style.color = 'red';
     }
     
     // Lower case check
     if (/[a-z]/.test(password)) {
         strength += 20;
-        document.getElementById('rule-lower').innerHTML = ' One lowercase letter';
+        document.getElementById('rule-lower').innerHTML = '✓ One lowercase letter';
         document.getElementById('rule-lower').style.color = 'green';
     } else {
-        document.getElementById('rule-lower').innerHTML = ' One lowercase letter';
+        document.getElementById('rule-lower').innerHTML = '✗ One lowercase letter';
         document.getElementById('rule-lower').style.color = 'red';
     }
     
     // Digit check
     if (/\\d/.test(password)) {
         strength += 20;
-        document.getElementById('rule-digit').innerHTML = ' One digit';
+        document.getElementById('rule-digit').innerHTML = '✓ One digit';
         document.getElementById('rule-digit').style.color = 'green';
     } else {
-        document.getElementById('rule-digit').innerHTML = ' One digit';
+        document.getElementById('rule-digit').innerHTML = '✗ One digit';
         document.getElementById('rule-digit').style.color = 'red';
     }
     
     // Special character check
     if (/[!@#$%^&*(),.?":{}|<>]/.test(password)) {
         strength += 20;
-        document.getElementById('rule-special').innerHTML = ' One special character';
+        document.getElementById('rule-special').innerHTML = '✓ One special character';
         document.getElementById('rule-special').style.color = 'green';
     } else {
-        document.getElementById('rule-special').innerHTML = ' One special character';
+        document.getElementById('rule-special').innerHTML = '✗ One special character';
         document.getElementById('rule-special').style.color = 'red';
     }
     
@@ -1313,10 +1246,10 @@ function checkPasswordMatch() {
         matchDiv.innerHTML = '';
         matchDiv.style.color = '';
     } else if (password === confirm) {
-        matchDiv.innerHTML = ' Passwords match';
+        matchDiv.innerHTML = '✓ Passwords match';
         matchDiv.style.color = 'green';
     } else {
-        matchDiv.innerHTML = ' Passwords do not match';
+        matchDiv.innerHTML = '✗ Passwords do not match';
         matchDiv.style.color = 'red';
     }
 }
@@ -1360,7 +1293,9 @@ def get_pending_approval_content():
     <div class="col-md-6">
         <div class="card shadow">
             <div class="card-header bg-warning text-white">
-                <h4 class="card-title text-center mb-0"><i class="fas fa-clock"></i> Account Pending Approval</h4>
+                <h4 class="card-title text-center mb-0">
+                    <i class="fas fa-clock"></i> Account Pending Approval
+                </h4>
             </div>
             <div class="card-body text-center">
                 <i class="fas fa-user-clock fa-4x text-warning mb-3"></i>
@@ -1382,9 +1317,17 @@ def get_pending_approval_content():
 
 def get_admin_dashboard_content():
     """Admin dashboard content"""
-    pending_count = len(pending_approvals)
-    approved_count = len([u for u in users if u['approval_status'] == APPROVED])
-    total_users = len(users)
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT COUNT(*) as count FROM users")
+    total = cursor.fetchone()['count']
+    cursor.execute("SELECT COUNT(*) as count FROM users WHERE approval_status = 'pending'")
+    pending = cursor.fetchone()['count']
+    cursor.execute("SELECT COUNT(*) as count FROM users WHERE approval_status = 'approved'")
+    approved = cursor.fetchone()['count']
+    cursor.execute("SELECT COUNT(*) as count FROM appointments")
+    appointments_count = cursor.fetchone()['count']
+    conn.close()
     
     content = f'''
 <div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-3 pb-2 mb-3 border-bottom">
@@ -1396,7 +1339,7 @@ def get_admin_dashboard_content():
         <div class="card text-white bg-primary h-100">
             <div class="card-body text-center">
                 <h5><i class="fas fa-users fa-2x"></i></h5>
-                <h3>{total_users}</h3>
+                <h3>{total}</h3>
                 <h6>Total Users</h6>
             </div>
         </div>
@@ -1405,7 +1348,7 @@ def get_admin_dashboard_content():
         <div class="card text-white bg-success h-100">
             <div class="card-body text-center">
                 <h5><i class="fas fa-check-circle fa-2x"></i></h5>
-                <h3>{approved_count}</h3>
+                <h3>{approved}</h3>
                 <h6>Approved Users</h6>
             </div>
         </div>
@@ -1414,7 +1357,7 @@ def get_admin_dashboard_content():
         <div class="card text-white bg-warning h-100">
             <div class="card-body text-center">
                 <h5><i class="fas fa-clock fa-2x"></i></h5>
-                <h3>{pending_count}</h3>
+                <h3>{pending}</h3>
                 <h6>Pending Approval</h6>
             </div>
         </div>
@@ -1423,7 +1366,7 @@ def get_admin_dashboard_content():
         <div class="card text-white bg-info h-100">
             <div class="card-body text-center">
                 <h5><i class="fas fa-calendar-alt fa-2x"></i></h5>
-                <h3>{len(appointments)}</h3>
+                <h3>{appointments_count}</h3>
                 <h6>Appointments</h6>
             </div>
         </div>
@@ -1439,7 +1382,7 @@ def get_admin_dashboard_content():
             <div class="card-body">
                 <div class="d-grid gap-2">
                     <a href="/admin/pending" class="btn btn-warning">
-                        <i class="fas fa-clock"></i> Review Pending Approvals ({pending_count})
+                        <i class="fas fa-clock"></i> Review Pending Approvals ({pending})
                     </a>
                     <a href="/admin/users" class="btn btn-primary">
                         <i class="fas fa-users-cog"></i> Manage Users
@@ -1523,15 +1466,19 @@ def get_pending_users_content():
                 'patient': 'bg-success'
             }.get(user['role'], 'bg-secondary')
             
+            # Use direct dictionary access instead of .get()
+            phone = user['phone'] if user['phone'] else 'N/A'
+            created_at = user['created_at'] if user['created_at'] else 'Unknown'
+            
             content += f'''
                     <tr>
                         <td>{user['id']}</td>
                         <td><strong>{user['username']}</strong></td>
                         <td>{full_name}</td>
                         <td>{user['email']}</td>
-                        <td>{user.get('phone', 'N/A')}</td>
+                        <td>{phone}</td>
                         <td><span class="badge {role_badge}">{user['role'].title()}</span></td>
-                        <td>{user.get('created_at', 'Unknown')}</td>
+                        <td>{created_at}</td>
                         <td>
                             <a href="/admin/approve/{user['id']}" class="btn btn-sm btn-success" onclick="return confirm('Approve this user?')">
                                 <i class="fas fa-check"></i> Approve
@@ -1565,7 +1512,7 @@ def get_pending_users_content():
 
 def get_manage_users_content():
     """Content for managing all users"""
-    all_users = sorted(users, key=lambda x: (x['role'], x['username']))
+    all_users = get_all_users()
     
     content = '''
 <div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-3 pb-2 mb-3 border-bottom">
@@ -1605,7 +1552,12 @@ def get_manage_users_content():
             'patient': 'bg-success'
         }.get(user['role'], 'bg-secondary')
         
-        status_badge = 'bg-success' if user['approval_status'] == APPROVED else ('bg-warning' if user['approval_status'] == PENDING else 'bg-danger')
+        status_badge = 'bg-success' if user['approval_status'] == 'approved' else ('bg-warning' if user['approval_status'] == 'pending' else 'bg-danger')
+        
+        # Use direct dictionary access with fallback
+        created_at = user['created_at'] if user['created_at'] else 'Unknown'
+        last_login = user['last_login'] if user['last_login'] else 'Never'
+        login_count = user['login_count'] if user['login_count'] else 0
         
         content += f'''
                     <tr>
@@ -1615,21 +1567,15 @@ def get_manage_users_content():
                         <td>{user['email']}</td>
                         <td><span class="badge {role_badge}">{user['role'].title()}</span></td>
                         <td><span class="badge {status_badge}">{user['approval_status'].title()}</span></td>
-                        <td>{user.get('created_at', 'Unknown')}</td>
-                        <td>{user.get('last_login', 'Never')}</td>
-                        <td><span class="badge bg-secondary">{user.get('login_count', 0)}</span></td>
+                        <td>{created_at}</td>
+                        <td>{last_login}</td>
+                        <td><span class="badge bg-secondary">{login_count}</span></td>
                         <td>
         '''
         
         # Don't allow admin to delete other admins
         if user['role'] != 'admin':
-            if user['approval_status'] == APPROVED:
-                content += f'''
-                            <a href="/admin/deactivate/{user['id']}" class="btn btn-sm btn-warning" onclick="return confirm('Deactivate this user?')">
-                                <i class="fas fa-ban"></i> Deactivate
-                            </a>
-                '''
-            elif user['approval_status'] == PENDING:
+            if user['approval_status'] == 'pending':
                 content += f'''
                             <a href="/admin/approve/{user['id']}" class="btn btn-sm btn-success">
                                 <i class="fas fa-check"></i> Approve
@@ -1701,13 +1647,15 @@ def get_login_history_content():
             'patient': 'bg-success'
         }.get(entry['role'], 'bg-secondary')
         
+        last_login = entry['last_login'] if entry['last_login'] else 'Never'
+        
         content += f'''
                     <tr>
-                        <td>{entry['user_id']}</td>
+                        <td>{entry['id']}</td>
                         <td><strong>{entry['username']}</strong></td>
-                        <td>{entry['full_name']}</td>
+                        <td>{entry['first_name']} {entry['last_name']}</td>
                         <td><span class="badge {role_badge}">{entry['role'].title()}</span></td>
-                        <td>{entry['last_login']}</td>
+                        <td>{last_login}</td>
                         <td><span class="badge bg-secondary">{entry['login_count']}</span></td>
                     </tr>
         '''
@@ -1723,6 +1671,7 @@ def get_login_history_content():
     return content
 
 def get_dashboard_content():
+    """Regular user dashboard"""
     content = '''
 <div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-3 pb-2 mb-3 border-bottom">
     <h1 class="h2"><i class="fas fa-tachometer-alt"></i> Dashboard</h1>
@@ -1835,9 +1784,10 @@ def get_dashboard_content():
     return content
 
 def get_appointments_content(appointments_list, user_role='patient'):
-    appointments_html = '''
+    """Appointments list view"""
+    appointments_html = f'''
     <div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-3 pb-2 mb-3 border-bottom">
-        <h1 class="h2"><i class="fas fa-calendar-alt"></i> {0}</h1>
+        <h1 class="h2"><i class="fas fa-calendar-alt"></i> {"My Appointments" if user_role == "patient" else "All Appointments"}</h1>
     </div>
 
     <div class="card">
@@ -1845,7 +1795,7 @@ def get_appointments_content(appointments_list, user_role='patient'):
             <h5 class="card-title mb-0"><i class="fas fa-list"></i> Appointment List</h5>
         </div>
         <div class="card-body">
-    '''.format('My Appointments' if user_role == 'patient' else 'All Appointments')
+    '''
     
     if appointments_list:
         appointments_html += '''
@@ -1866,71 +1816,54 @@ def get_appointments_content(appointments_list, user_role='patient'):
         '''
         
         for appointment in appointments_list:
-            status_class = ''
-            if appointment['status'] == 'pending':
-                status_class = 'status-pending'
-            elif appointment['status'] == 'approved':
-                status_class = 'status-approved'
-            elif appointment['status'] == 'completed':
-                status_class = 'status-completed'
-            elif appointment['status'] == 'cancelled':
-                status_class = 'status-cancelled'
-            elif appointment['status'] == 'scheduled':
-                status_class = 'status-scheduled'
+            status_class = f"status-{appointment['status']}"
             
             # Format datetime for display
-            appointment_datetime = appointment['appointment_date']
-            if isinstance(appointment_datetime, str):
-                try:
-                    appointment_datetime = datetime.datetime.strptime(appointment_datetime, '%Y-%m-%d %H:%M:%S')
-                except:
-                    appointment_datetime = datetime.datetime.now()
+            try:
+                appt_datetime = datetime.datetime.strptime(appointment['appointment_date'], '%Y-%m-%d %H:%M:%S')
+                appt_date = appt_datetime.strftime('%Y-%m-%d')
+                appt_time = appt_datetime.strftime('%I:%M %p')
+            except:
+                appt_date = appointment['appointment_date']
+                appt_time = ''
             
-            appointment_date = appointment_datetime.strftime('%Y-%m-%d')
-            appointment_time = appointment_datetime.strftime('%I:%M %p')
+            patient_name = appointment.get('patient_name', 'Unknown')
+            doctor_name = appointment.get('doctor_name', 'Unknown')
+            reason = appointment.get('reason', 'General Checkup')
             
-            appointments_html += '''
+            appointments_html += f'''
                         <tr>
-                            <td>{0}</td>
-                            <td><strong>{1}</strong></td>
-                            <td>{2}</td>
-                            <td>{3} at {4}</td>
-                            <td>{5}</td>
-                            <td><span class="badge {6}">{7}</span></td>
+                            <td>{appointment['id']}</td>
+                            <td><strong>{patient_name}</strong></td>
+                            <td>{doctor_name}</td>
+                            <td>{appt_date} at {appt_time}</td>
+                            <td>{reason}</td>
+                            <td><span class="badge {status_class}">{appointment['status'].title()}</span></td>
                             <td>
-            '''.format(
-                appointment['id'],
-                appointment.get('patient_name', 'Unknown'),
-                appointment.get('doctor_name', 'Unknown'),
-                appointment_date,
-                appointment_time,
-                appointment.get('reason', 'General Checkup'),
-                status_class,
-                appointment['status'].title()
-            )
+            '''
             
-            # Add action buttons
+            # Add action buttons based on role and status
             if user_role == 'patient' and appointment['status'] == 'scheduled':
-                appointments_html += '''
-                                <button class="btn btn-sm btn-warning" onclick="cancelAppointment({0})">
+                appointments_html += f'''
+                                <a href="/appointment/{appointment['id']}/cancel" class="btn btn-sm btn-warning" onclick="return confirm('Cancel this appointment?')">
                                     <i class="fas fa-times"></i> Cancel
-                                </button>
-                '''.format(appointment['id'])
+                                </a>
+                '''
             elif user_role in ['doctor', 'admin'] and appointment['status'] == 'scheduled':
-                appointments_html += '''
-                                <button class="btn btn-sm btn-success" onclick="approveAppointment({0})">
+                appointments_html += f'''
+                                <a href="/appointment/{appointment['id']}/approve" class="btn btn-sm btn-success" onclick="return confirm('Approve this appointment?')">
                                     <i class="fas fa-check"></i> Approve
-                                </button>
-                                <button class="btn btn-sm btn-danger" onclick="rejectAppointment({0})">
+                                </a>
+                                <a href="/appointment/{appointment['id']}/reject" class="btn btn-sm btn-danger" onclick="return confirm('Reject this appointment?')">
                                     <i class="fas fa-times"></i> Reject
-                                </button>
-                '''.format(appointment['id'])
+                                </a>
+                '''
             elif user_role in ['doctor', 'admin'] and appointment['status'] == 'approved':
-                appointments_html += '''
-                                <button class="btn btn-sm btn-info" onclick="completeAppointment({0})">
+                appointments_html += f'''
+                                <a href="/appointment/{appointment['id']}/complete" class="btn btn-sm btn-info" onclick="return confirm('Mark as completed?')">
                                     <i class="fas fa-check-double"></i> Complete
-                                </button>
-                '''.format(appointment['id'])
+                                </a>
+                '''
             
             appointments_html += '''
                             </td>
@@ -1953,38 +1886,15 @@ def get_appointments_content(appointments_list, user_role='patient'):
     appointments_html += '''
         </div>
     </div>
-    
-    <script>
-    function approveAppointment(appointmentId) {
-        if (confirm('Are you sure you want to approve this appointment?')) {
-            window.location.href = '/appointment/' + appointmentId + '/approve';
-        }
-    }
-    
-    function rejectAppointment(appointmentId) {
-        if (confirm('Are you sure you want to reject this appointment?')) {
-            window.location.href = '/appointment/' + appointmentId + '/reject';
-        }
-    }
-    
-    function completeAppointment(appointmentId) {
-        if (confirm('Are you sure you want to mark this appointment as completed?')) {
-            window.location.href = '/appointment/' + appointmentId + '/complete';
-        }
-    }
-    
-    function cancelAppointment(appointmentId) {
-        if (confirm('Are you sure you want to cancel this appointment?')) {
-            window.location.href = '/appointment/' + appointmentId + '/cancel';
-        }
-    }
-    </script>
     '''
     
     return appointments_html
 
 def get_book_appointment_content(doctors_list):
-    content = '''
+    """Book appointment form"""
+    today = datetime.date.today().strftime('%Y-%m-%d')
+    
+    content = f'''
     <div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-3 pb-2 mb-3 border-bottom">
         <h1 class="h2"><i class="fas fa-calendar-plus"></i> Book Appointment</h1>
     </div>
@@ -2004,19 +1914,19 @@ def get_book_appointment_content(doctors_list):
     '''
     
     for doctor in doctors_list:
-        specialization = doctor.get('specialization', 'General Practitioner')
-        content += '''
-                                <option value="{0}">{1} {2} - {3}</option>
-        '''.format(doctor['id'], doctor['first_name'], doctor['last_name'], specialization)
+        specialization = doctor['specialization'] if doctor['specialization'] else 'General Practitioner'
+        content += f'''
+                                <option value="{doctor['id']}">Dr. {doctor['first_name']} {doctor['last_name']} - {specialization}</option>
+        '''
     
-    content += '''
+    content += f'''
                             </select>
                         </div>
                     </div>
                     <div class="col-md-6">
                         <div class="mb-3">
                             <label class="form-label"><i class="fas fa-calendar-day"></i> Appointment Date</label>
-                            <input type="date" class="form-control" name="appointment_date" required min="{0}">
+                            <input type="date" class="form-control" name="appointment_date" required min="{today}">
                         </div>
                     </div>
                 </div>
@@ -2063,11 +1973,12 @@ def get_book_appointment_content(doctors_list):
             </form>
         </div>
     </div>
-    '''.format(datetime.date.today().strftime('%Y-%m-%d'))
+    '''
     
     return content
 
 def get_patients_content(patients_list):
+    """Patients list view"""
     patients_html = '''
     <div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-3 pb-2 mb-3 border-bottom">
         <h1 class="h2"><i class="fas fa-users"></i> Patients</h1>
@@ -2092,6 +2003,7 @@ def get_patients_content(patients_list):
                             <th>Phone</th>
                             <th>Date of Birth</th>
                             <th>Gender</th>
+                            <th>Blood Type</th>
                             <th>Actions</th>
                         </tr>
                     </thead>
@@ -2099,33 +2011,28 @@ def get_patients_content(patients_list):
         '''
         
         for patient in patients_list:
-            patients_html += '''
+            # Use direct dictionary access
+            phone = patient.get('phone', 'N/A')
+            date_of_birth = patient.get('date_of_birth', 'N/A')
+            gender = patient.get('gender', 'N/A')
+            blood_type = patient.get('blood_type', 'Unknown')
+            
+            patients_html += f'''
                         <tr>
-                            <td>{0}</td>
-                            <td><strong>{1} {2}</strong></td>
-                            <td>{3}</td>
-                            <td>{4}</td>
-                            <td>{5}</td>
-                            <td><span class="badge bg-info">{6}</span></td>
+                            <td>{patient['patient_id']}</td>
+                            <td><strong>{patient['first_name']} {patient['last_name']}</strong></td>
+                            <td>{patient['email']}</td>
+                            <td>{phone}</td>
+                            <td>{date_of_birth}</td>
+                            <td><span class="badge bg-info">{gender.title()}</span></td>
+                            <td><span class="badge bg-secondary">{blood_type}</span></td>
                             <td>
-                                <button class="btn btn-sm btn-primary" onclick="viewPatient({0})">
-                                    <i class="fas fa-eye"></i> View
-                                </button>
-                                <button class="btn btn-sm btn-success" onclick="addRecord({7})">
+                                <a href="/add_medical_record?patient_id={patient['user_id']}" class="btn btn-sm btn-success">
                                     <i class="fas fa-file-medical"></i> Add Record
-                                </button>
+                                </a>
                             </td>
                         </tr>
-            '''.format(
-                patient['id'], 
-                patient['first_name'], 
-                patient['last_name'],
-                patient['email'],
-                patient.get('phone', 'N/A'),
-                patient.get('date_of_birth', 'N/A'),
-                patient.get('gender', 'N/A').title(),
-                patient['user_id']
-            )
+            '''
         
         patients_html += '''
                     </tbody>
@@ -2143,21 +2050,12 @@ def get_patients_content(patients_list):
     patients_html += '''
         </div>
     </div>
-    
-    <script>
-    function viewPatient(patientId) {
-        alert('View patient details for ID: ' + patientId);
-    }
-    
-    function addRecord(userId) {
-        window.location.href = '/add_medical_record?patient_id=' + userId;
-    }
-    </script>
     '''
     
     return patients_html
 
 def get_add_medical_record_content(patient_users, selected_patient_id=None):
+    """Add medical record form"""
     content = '''
     <div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-3 pb-2 mb-3 border-bottom">
         <h1 class="h2"><i class="fas fa-file-medical"></i> Add Medical Record</h1>
@@ -2179,9 +2077,9 @@ def get_add_medical_record_content(patient_users, selected_patient_id=None):
     
     for patient in patient_users:
         selected = 'selected' if str(patient['id']) == str(selected_patient_id) else ''
-        content += '''
-                                <option value="{0}" {1}>{2} {3}</option>
-        '''.format(patient['id'], selected, patient['first_name'], patient['last_name'])
+        content += f'''
+                                <option value="{patient['id']}" {selected}>{patient['first_name']} {patient['last_name']}</option>
+        '''
     
     content += '''
                             </select>
@@ -2190,12 +2088,11 @@ def get_add_medical_record_content(patient_users, selected_patient_id=None):
                     <div class="col-md-6">
                         <div class="mb-3">
                             <label class="form-label"><i class="fas fa-stethoscope"></i> Record Type</label>
-                            <select class="form-select" name="record_type" required>
+                            <select class="form-select" name="record_type" required id="recordType">
                                 <option value="consultation">Consultation</option>
                                 <option value="prescription">Prescription</option>
                                 <option value="lab_result">Lab Result</option>
                                 <option value="radiology">Radiology</option>
-                                <option value="surgery">Surgery</option>
                             </select>
                         </div>
                     </div>
@@ -2208,25 +2105,62 @@ def get_add_medical_record_content(patient_users, selected_patient_id=None):
                 
                 <div class="mb-3">
                     <label class="form-label"><i class="fas fa-file-alt"></i> Description</label>
-                    <textarea class="form-control" name="description" rows="4" placeholder="Enter detailed medical notes and observations"></textarea>
+                    <textarea class="form-control" name="description" rows="3" placeholder="Enter detailed medical notes"></textarea>
                 </div>
                 
                 <div class="row">
                     <div class="col-md-6">
                         <div class="mb-3">
                             <label class="form-label"><i class="fas fa-diagnoses"></i> Diagnosis</label>
-                            <textarea class="form-control" name="diagnosis" rows="3" placeholder="Enter diagnosis"></textarea>
+                            <textarea class="form-control" name="diagnosis" rows="2" placeholder="Enter diagnosis"></textarea>
                         </div>
                     </div>
                     <div class="col-md-6">
                         <div class="mb-3">
                             <label class="form-label"><i class="fas fa-thermometer-half"></i> Symptoms</label>
-                            <textarea class="form-control" name="symptoms" rows="3" placeholder="Enter patient symptoms"></textarea>
+                            <textarea class="form-control" name="symptoms" rows="2" placeholder="Enter symptoms"></textarea>
                         </div>
                     </div>
                 </div>
                 
-                <div class="d-grid gap-2 d-md-flex justify-content-md-end">
+                <!-- Prescription fields (hidden by default) -->
+                <div id="prescriptionFields" style="display: none;">
+                    <h6 class="mt-3"><i class="fas fa-prescription"></i> Prescription Details</h6>
+                    <div class="row">
+                        <div class="col-md-6">
+                            <div class="mb-3">
+                                <label class="form-label">Medication Name</label>
+                                <input type="text" class="form-control" name="medication_name" placeholder="e.g., Amoxicillin">
+                            </div>
+                        </div>
+                        <div class="col-md-6">
+                            <div class="mb-3">
+                                <label class="form-label">Dosage</label>
+                                <input type="text" class="form-control" name="dosage" placeholder="e.g., 500mg">
+                            </div>
+                        </div>
+                        <div class="col-md-6">
+                            <div class="mb-3">
+                                <label class="form-label">Frequency</label>
+                                <input type="text" class="form-control" name="frequency" placeholder="e.g., Twice daily">
+                            </div>
+                        </div>
+                        <div class="col-md-6">
+                            <div class="mb-3">
+                                <label class="form-label">Duration</label>
+                                <input type="text" class="form-control" name="duration" placeholder="e.g., 7 days">
+                            </div>
+                        </div>
+                        <div class="col-md-12">
+                            <div class="mb-3">
+                                <label class="form-label">Instructions</label>
+                                <textarea class="form-control" name="instructions" rows="2" placeholder="e.g., Take with food"></textarea>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                
+                <div class="d-grid gap-2 d-md-flex justify-content-md-end mt-3">
                     <a href="/dashboard" class="btn btn-secondary me-md-2">
                         <i class="fas fa-times"></i> Cancel
                     </a>
@@ -2237,12 +2171,30 @@ def get_add_medical_record_content(patient_users, selected_patient_id=None):
             </form>
         </div>
     </div>
+
+    <script>
+    // Show/hide prescription fields based on record type
+    document.getElementById('recordType').addEventListener('change', function() {
+        var recordType = this.value;
+        var prescriptionFields = document.getElementById('prescriptionFields');
+        
+        if (recordType === 'prescription') {
+            prescriptionFields.style.display = 'block';
+        } else {
+            prescriptionFields.style.display = 'none';
+        }
+    });
+    </script>
     '''
     
     return content
 
 def get_consent_content(patient_users, consent_records_list):
-    content = '''
+    """Consent management view"""
+    # Determine column width based on whether patient selector is shown
+    col_width = 'col-md-6' if session.get('role') != 'patient' else 'col-12'
+    
+    content = f'''
     <div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-3 pb-2 mb-3 border-bottom">
         <h1 class="h2"><i class="fas fa-clipboard-check"></i> Consent Management</h1>
     </div>
@@ -2265,17 +2217,17 @@ def get_consent_content(patient_users, consent_records_list):
                                 <option value="">Select Patient</option>
         '''
         for patient in patient_users:
-            content += '''
-                                <option value="{0}">{1} {2}</option>
-            '''.format(patient['id'], patient['first_name'], patient['last_name'])
+            content += f'''
+                                <option value="{patient['id']}">{patient['first_name']} {patient['last_name']}</option>
+            '''
         content += '''
                             </select>
                         </div>
                     </div>
         '''
     
-    content += '''
-                    <div class="{0}">
+    content += f'''
+                    <div class="{col_width}">
                         <div class="mb-3">
                             <label class="form-label"><i class="fas fa-clipboard-list"></i> Consent Type</label>
                             <select class="form-select" name="consent_type" required>
@@ -2322,7 +2274,7 @@ def get_consent_content(patient_users, consent_records_list):
             </form>
         </div>
     </div>
-    '''.format('col-md-6' if session.get('role') != 'patient' else 'col-12')
+    '''
     
     if consent_records_list:
         content += '''
@@ -2348,29 +2300,24 @@ def get_consent_content(patient_users, consent_records_list):
         
         for consent in consent_records_list:
             patient_name = consent.get('patient_name', session.get('name', 'Current User'))
-            purpose = consent.get('purpose', '')[:60] + ('...' if len(consent.get('purpose', '')) > 60 else '')
+            purpose = consent.get('purpose', '')
+            if purpose and len(purpose) > 60:
+                purpose = purpose[:60] + '...'
+            
             consent_given = 'Yes' if consent.get('consent_given') else 'No'
             badge_class = 'bg-success' if consent.get('consent_given') else 'bg-danger'
             expiration = consent.get('expiration_date', 'Never')
             
-            content += '''
+            content += f'''
                         <tr>
-                            <td>{0}</td>
-                            <td><strong>{1}</strong></td>
-                            <td><span class="badge bg-primary">{2}</span></td>
-                            <td><span class="badge {3}">{4}</span></td>
-                            <td>{5}</td>
-                            <td>{6}</td>
+                            <td>{consent.get('created_at', '')}</td>
+                            <td><strong>{patient_name}</strong></td>
+                            <td><span class="badge bg-primary">{consent.get('consent_type', '')}</span></td>
+                            <td><span class="badge {badge_class}">{consent_given}</span></td>
+                            <td>{purpose}</td>
+                            <td>{expiration}</td>
                         </tr>
-            '''.format(
-                consent.get('created_at', ''),
-                patient_name,
-                consent.get('consent_type', ''),
-                badge_class,
-                consent_given,
-                purpose,
-                expiration
-            )
+            '''
         
         content += '''
                     </tbody>
@@ -2386,114 +2333,105 @@ def get_consent_content(patient_users, consent_records_list):
 
 @app.route('/')
 def index():
+    """Home page / Login redirect"""
     if 'user_id' in session:
         user = find_user_by_id(session['user_id'])
-        if user and user['approval_status'] == APPROVED:
+        if user and user['approval_status'] == 'approved':
+            if user['role'] == 'admin':
+                return redirect('/admin/dashboard')
             return redirect('/dashboard')
-        elif user and user['approval_status'] == PENDING:
+        elif user and user['approval_status'] == 'pending':
             return render_template_string(render_page(get_pending_approval_content(), "Pending Approval"))
     return render_template_string(render_page(get_login_content(), "Login - SecureHealth Lesotho"))
 
 @app.route('/login', methods=['GET', 'POST'])
 def login():
+    """Login route"""
     if request.method == 'POST':
         username = request.form['username']
         password = request.form['password']
         
         user = find_user_by_username(username)
         
-        if user and check_user_password(username, password):
-            if user['approval_status'] == APPROVED:
+        if user and user['password'] == password:
+            if user['approval_status'] == 'approved':
                 session['user_id'] = user['id']
                 session['username'] = user['username']
                 session['role'] = user['role']
                 session['name'] = f"{user['first_name']} {user['last_name']}"
                 record_login(user['id'])
                 flash('Login successful! Welcome to SecureHealth Lesotho.', 'success')
+                
+                if user['role'] == 'admin':
+                    return redirect('/admin/dashboard')
                 return redirect('/dashboard')
-            elif user['approval_status'] == PENDING:
+            elif user['approval_status'] == 'pending':
                 flash('Your account is pending admin approval. Please wait for an administrator to approve your account.', 'warning')
-                return render_template_string(render_page(get_login_content(), "Login - SecureHealth Lesotho"))
             else:
                 flash('Your account has been rejected. Please contact administrator.', 'error')
-                return render_template_string(render_page(get_login_content(), "Login - SecureHealth Lesotho"))
         else:
-            if not user:
-                flash('User not found. Please check your username or register for a new account.', 'error')
-            else:
-                flash('Invalid password. Please try again.', 'error')
+            flash('Invalid username or password', 'error')
     
     return render_template_string(render_page(get_login_content(), "Login - SecureHealth Lesotho"))
 
 @app.route('/register', methods=['GET', 'POST'])
 def register():
+    """Registration route"""
     if request.method == 'POST':
         # Get form data
         username = request.form['username']
         email = request.form['email']
         password = request.form['password']
-        confirm_password = request.form['confirm_password']
+        confirm = request.form['confirm_password']
         role = request.form['role']
         first_name = request.form['first_name']
         last_name = request.form['last_name']
         phone = request.form['phone']
         
-        # Validate required fields
-        if not all([username, email, password, confirm_password, role, first_name, last_name, phone]):
-            flash('Please fill in all required fields.', 'error')
-            return redirect('/register')
-        
-        # Check if passwords match
-        if password != confirm_password:
-            flash('Passwords do not match. Please try again.', 'error')
-            return redirect('/register')
-        
-        # Validate password strength
-        is_valid, message = validate_password(password)
-        if not is_valid:
-            flash(message, 'error')
-            return redirect('/register')
-        
-        # Check if terms are accepted
-        if 'terms' not in request.form:
-            flash('You must agree to the Terms of Service and Privacy Policy.', 'error')
+        # Validate passwords match
+        if password != confirm:
+            flash('Passwords do not match', 'error')
             return redirect('/register')
         
         # Collect additional data based on role
         additional_data = {}
         if role == 'doctor':
-            additional_data['specialization'] = request.form.get('specialization', 'General Medicine')
+            additional_data['specialization'] = request.form.get('specialization')
         elif role == 'patient':
             additional_data['date_of_birth'] = request.form.get('date_of_birth')
             additional_data['gender'] = request.form.get('gender')
             additional_data['blood_type'] = request.form.get('blood_type')
             additional_data['allergies'] = request.form.get('allergies')
+            additional_data['emergency_contact'] = request.form.get('emergency_contact')
+            additional_data['address'] = request.form.get('address')
+            additional_data['medical_history'] = request.form.get('medical_history')
         
-        # Register the user
+        # Register user
         success, message = register_user(username, email, password, role, first_name, last_name, phone, additional_data)
         
         if success:
             flash(message, 'success')
             return redirect('/login')
         else:
-            flash(f'Registration failed: {message}', 'error')
-            return redirect('/register')
+            flash(message, 'error')
     
     return render_template_string(render_page(get_register_content(), "Register - SecureHealth Lesotho"))
 
 @app.route('/dashboard')
 def dashboard():
+    """User dashboard"""
     if 'user_id' not in session:
         return redirect('/login')
     
     user = find_user_by_id(session['user_id'])
-    if not user or user['approval_status'] != APPROVED:
+    if not user or user['approval_status'] != 'approved':
         return redirect('/')
     
     return render_template_string(render_page(get_dashboard_content(), "Dashboard"))
 
 @app.route('/admin/dashboard')
-def admin_dashboard():
+def admin_dashboard_route():
+    """Admin dashboard"""
     if 'user_id' not in session or session['role'] != 'admin':
         flash('Access denied. Admin privileges required.', 'error')
         return redirect('/dashboard')
@@ -2502,6 +2440,7 @@ def admin_dashboard():
 
 @app.route('/admin/pending')
 def admin_pending():
+    """Pending approvals page"""
     if 'user_id' not in session or session['role'] != 'admin':
         flash('Access denied. Admin privileges required.', 'error')
         return redirect('/dashboard')
@@ -2510,6 +2449,7 @@ def admin_pending():
 
 @app.route('/admin/users')
 def admin_users():
+    """Manage users page"""
     if 'user_id' not in session or session['role'] != 'admin':
         flash('Access denied. Admin privileges required.', 'error')
         return redirect('/dashboard')
@@ -2518,6 +2458,7 @@ def admin_users():
 
 @app.route('/admin/login-history')
 def admin_login_history():
+    """Login history page"""
     if 'user_id' not in session or session['role'] != 'admin':
         flash('Access denied. Admin privileges required.', 'error')
         return redirect('/dashboard')
@@ -2526,34 +2467,37 @@ def admin_login_history():
 
 @app.route('/admin/approve/<int:user_id>')
 def admin_approve(user_id):
+    """Approve a user"""
     if 'user_id' not in session or session['role'] != 'admin':
-        flash('Access denied. Admin privileges required.', 'error')
+        flash('Access denied', 'error')
         return redirect('/dashboard')
     
     if approve_user(user_id):
-        flash(f'User {user_id} has been approved successfully.', 'success')
+        flash(f'User has been approved successfully.', 'success')
     else:
-        flash(f'Error approving user {user_id}.', 'error')
+        flash(f'Error approving user.', 'error')
     
     return redirect('/admin/pending')
 
 @app.route('/admin/reject/<int:user_id>')
 def admin_reject(user_id):
+    """Reject a user"""
     if 'user_id' not in session or session['role'] != 'admin':
-        flash('Access denied. Admin privileges required.', 'error')
+        flash('Access denied', 'error')
         return redirect('/dashboard')
     
     if reject_user(user_id):
-        flash(f'User {user_id} has been rejected.', 'success')
+        flash(f'User has been rejected.', 'success')
     else:
-        flash(f'Error rejecting user {user_id}.', 'error')
+        flash(f'Error rejecting user.', 'error')
     
     return redirect('/admin/pending')
 
 @app.route('/admin/delete/<int:user_id>')
 def admin_delete(user_id):
+    """Delete a user"""
     if 'user_id' not in session or session['role'] != 'admin':
-        flash('Access denied. Admin privileges required.', 'error')
+        flash('Access denied', 'error')
         return redirect('/dashboard')
     
     user = find_user_by_id(user_id)
@@ -2562,29 +2506,15 @@ def admin_delete(user_id):
         return redirect('/admin/users')
     
     if delete_user(user_id):
-        flash(f'User {user_id} has been permanently deleted.', 'success')
+        flash(f'User has been permanently deleted.', 'success')
     else:
-        flash(f'Error deleting user {user_id}.', 'error')
-    
-    return redirect('/admin/users')
-
-@app.route('/admin/deactivate/<int:user_id>')
-def admin_deactivate(user_id):
-    if 'user_id' not in session or session['role'] != 'admin':
-        flash('Access denied. Admin privileges required.', 'error')
-        return redirect('/dashboard')
-    
-    user = find_user_by_id(user_id)
-    if user:
-        user['is_active'] = False
-        flash(f'User {user_id} has been deactivated.', 'success')
-    else:
-        flash(f'Error deactivating user {user_id}.', 'error')
+        flash(f'Error deleting user.', 'error')
     
     return redirect('/admin/users')
 
 @app.route('/patients')
 def patients_route():
+    """Patients list page"""
     if 'user_id' not in session or session['role'] not in ['doctor', 'nurse', 'admin']:
         flash('Access denied. You need staff privileges to view patients.', 'error')
         return redirect('/dashboard')
@@ -2594,6 +2524,7 @@ def patients_route():
 
 @app.route('/add_medical_record', methods=['GET', 'POST'])
 def add_medical_record_route():
+    """Add medical record page"""
     if 'user_id' not in session or session['role'] not in ['doctor', 'nurse', 'admin']:
         flash('Access denied. You need staff privileges to add medical records.', 'error')
         return redirect('/dashboard')
@@ -2616,6 +2547,14 @@ def add_medical_record_route():
             'symptoms': symptoms
         }
         
+        # Add prescription data if present
+        if record_type == 'prescription':
+            record_data['medication_name'] = request.form.get('medication_name')
+            record_data['dosage'] = request.form.get('dosage')
+            record_data['frequency'] = request.form.get('frequency')
+            record_data['duration'] = request.form.get('duration')
+            record_data['instructions'] = request.form.get('instructions')
+        
         record_id = add_medical_record(patient_user_id, session['user_id'], record_data)
         
         if record_id:
@@ -2625,16 +2564,28 @@ def add_medical_record_route():
         
         return redirect('/dashboard')
     
-    patient_users = get_patient_users()
+    # Get all approved patients for dropdown
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute('''
+        SELECT u.id, u.first_name, u.last_name
+        FROM users u
+        WHERE u.role = 'patient' AND u.approval_status = 'approved'
+        ORDER BY u.first_name
+    ''')
+    patient_users = cursor.fetchall()
+    conn.close()
+    
     return render_template_string(render_page(get_add_medical_record_content(patient_users, selected_patient_id), "Add Medical Record"))
 
 @app.route('/consent', methods=['GET', 'POST'])
 def consent_route():
+    """Consent management page"""
     if 'user_id' not in session:
         return redirect('/login')
     
     user = find_user_by_id(session['user_id'])
-    if not user or user['approval_status'] != APPROVED:
+    if not user or user['approval_status'] != 'approved':
         return redirect('/')
     
     if request.method == 'POST':
@@ -2668,24 +2619,59 @@ def consent_route():
     # Get patients for dropdown (if staff)
     patient_users = []
     if session.get('role') != 'patient':
-        patient_users = get_patient_users()
+        conn = get_db()
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT u.id, u.first_name, u.last_name
+            FROM users u
+            WHERE u.role = 'patient' AND u.approval_status = 'approved'
+            ORDER BY u.first_name
+        ''')
+        patient_users = cursor.fetchall()
+        conn.close()
     
     # Get consent history
     if session.get('role') == 'patient':
         consent_data = get_patient_consents(session['user_id'])
+        
+        # Add patient name for display
+        for consent in consent_data:
+            consent['patient_name'] = session['name']
     else:
-        consent_data = get_all_consents()
+        conn = get_db()
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT c.*, 
+                   u.first_name as patient_first, u.last_name as patient_last,
+                   ru.first_name as recorded_by_first, ru.last_name as recorded_by_last
+            FROM consent_records c
+            JOIN patients p ON c.patient_id = p.id
+            JOIN users u ON p.user_id = u.id
+            JOIN users ru ON c.recorded_by = ru.id
+            ORDER BY c.created_at DESC
+        ''')
+        consent_data = cursor.fetchall()
+        conn.close()
+        
+        # Format for template
+        formatted_consents = []
+        for consent in consent_data:
+            consent_dict = dict(consent)
+            consent_dict['patient_name'] = f"{consent_dict['patient_first']} {consent_dict['patient_last']}"
+            formatted_consents.append(consent_dict)
+        consent_data = formatted_consents
     
     return render_template_string(render_page(get_consent_content(patient_users, consent_data), "Consent Management"))
 
 @app.route('/book_appointment', methods=['GET', 'POST'])
 def book_appointment_route():
+    """Book appointment page"""
     if 'user_id' not in session or session['role'] != 'patient':
         flash('Access denied. Only patients can book appointments.', 'error')
         return redirect('/dashboard')
     
     user = find_user_by_id(session['user_id'])
-    if not user or user['approval_status'] != APPROVED:
+    if not user or user['approval_status'] != 'approved':
         return redirect('/')
     
     if request.method == 'POST':
@@ -2703,18 +2689,7 @@ def book_appointment_route():
         
         if patient:
             # Create new appointment
-            appointment_id = len(appointments) + 1
-            appointment = {
-                'id': appointment_id,
-                'patient_id': patient['id'],
-                'doctor_id': doctor_id,
-                'appointment_date': appointment_datetime,
-                'status': 'scheduled',
-                'reason': reason,
-                'notes': notes,
-                'created_at': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-            }
-            appointments.append(appointment)
+            appointment_id = add_appointment(patient['id'], doctor_id, appointment_datetime, reason, notes)
             flash('Appointment booked successfully!', 'success')
         else:
             flash('Patient record not found. Please contact administrator.', 'error')
@@ -2726,12 +2701,13 @@ def book_appointment_route():
 
 @app.route('/my_appointments')
 def my_appointments_route():
+    """My appointments page for patients"""
     if 'user_id' not in session or session['role'] != 'patient':
         flash('Access denied. Only patients can view their appointments.', 'error')
         return redirect('/dashboard')
     
     user = find_user_by_id(session['user_id'])
-    if not user or user['approval_status'] != APPROVED:
+    if not user or user['approval_status'] != 'approved':
         return redirect('/')
     
     # Get patient
@@ -2747,24 +2723,26 @@ def my_appointments_route():
 
 @app.route('/appointments')
 def appointments_route():
+    """All appointments page for staff"""
     if 'user_id' not in session or session['role'] not in ['doctor', 'nurse', 'admin']:
         flash('Access denied. You need staff privileges to view appointments.', 'error')
         return redirect('/dashboard')
     
     user = find_user_by_id(session['user_id'])
-    if not user or user['approval_status'] != APPROVED:
+    if not user or user['approval_status'] != 'approved':
         return redirect('/')
     
     all_appointments = get_all_appointments()
     return render_template_string(render_page(get_appointments_content(all_appointments, session['role']), "All Appointments"))
 
 @app.route('/appointment/<int:appointment_id>/<action>')
-def update_appointment_status(appointment_id, action):
+def update_appointment_status_route(appointment_id, action):
+    """Update appointment status"""
     if 'user_id' not in session:
         return redirect('/login')
     
     user = find_user_by_id(session['user_id'])
-    if not user or user['approval_status'] != APPROVED:
+    if not user or user['approval_status'] != 'approved':
         return redirect('/')
     
     valid_actions = ['approve', 'reject', 'complete', 'cancel']
@@ -2772,12 +2750,17 @@ def update_appointment_status(appointment_id, action):
         flash('Invalid action.', 'error')
         return redirect(request.referrer or '/dashboard')
     
-    # Find appointment
-    appointment = None
-    for app in appointments:
-        if app['id'] == appointment_id:
-            appointment = app
-            break
+    # Get appointment
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute('''
+        SELECT a.*, p.user_id as patient_user_id
+        FROM appointments a
+        JOIN patients p ON a.patient_id = p.id
+        WHERE a.id = ?
+    ''', (appointment_id,))
+    appointment = cursor.fetchone()
+    conn.close()
     
     if not appointment:
         flash('Appointment not found.', 'error')
@@ -2785,8 +2768,7 @@ def update_appointment_status(appointment_id, action):
     
     # Check permissions
     if session['role'] == 'patient':
-        patient = find_patient_by_user_id(session['user_id'])
-        if not patient or appointment['patient_id'] != patient['id']:
+        if appointment['patient_user_id'] != session['user_id']:
             flash('Access denied.', 'error')
             return redirect('/my_appointments')
         if action != 'cancel' or appointment['status'] != 'scheduled':
@@ -2804,12 +2786,10 @@ def update_appointment_status(appointment_id, action):
     new_status = status_map[action]
     
     # Update appointment status
-    for app in appointments:
-        if app['id'] == appointment_id:
-            app['status'] = new_status
-            break
-    
-    flash(f'Appointment {action}d successfully!', 'success')
+    if update_appointment_status(appointment_id, new_status):
+        flash(f'Appointment {action}d successfully!', 'success')
+    else:
+        flash('Error updating appointment.', 'error')
     
     # Redirect back to appropriate page
     if session['role'] == 'patient':
@@ -2819,6 +2799,7 @@ def update_appointment_status(appointment_id, action):
 
 @app.route('/logout')
 def logout():
+    """Logout route"""
     session.clear()
     flash('You have been successfully logged out.', 'info')
     return redirect('/')
@@ -2826,11 +2807,12 @@ def logout():
 # API endpoint for mobile app to get prescriptions
 @app.route('/api/prescriptions/<int:patient_user_id>')
 def api_patient_prescriptions(patient_user_id):
+    """API endpoint for prescriptions"""
     if 'user_id' not in session:
         return jsonify({'error': 'Authentication required'}), 401
     
     user = find_user_by_id(session['user_id'])
-    if not user or user['approval_status'] != APPROVED:
+    if not user or user['approval_status'] != 'approved':
         return jsonify({'error': 'Account not approved'}), 403
     
     # Find patient
@@ -2839,27 +2821,37 @@ def api_patient_prescriptions(patient_user_id):
         return jsonify({'error': 'Patient not found'}), 404
     
     # Get prescriptions for this patient
-    patient_prescriptions = []
-    for prescription in prescriptions:
-        # Find the medical record for this prescription
-        for record in medical_records:
-            if record['id'] == prescription['medical_record_id'] and record['patient_id'] == patient['id']:
-                # Get doctor info
-                doctor = find_user_by_id(record['doctor_id'])
-                prescription_copy = prescription.copy()
-                if doctor:
-                    prescription_copy['doctor_name'] = f"{doctor['first_name']} {doctor['last_name']}"
-                patient_prescriptions.append(prescription_copy)
-                break
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute('''
+        SELECT p.*, mr.diagnosis, u.first_name as doctor_first, u.last_name as doctor_last
+        FROM prescriptions p
+        JOIN medical_records mr ON p.medical_record_id = mr.id
+        JOIN users u ON mr.doctor_id = u.id
+        WHERE mr.patient_id = ?
+        ORDER BY p.prescribed_date DESC
+    ''', (patient['id'],))
     
-    return jsonify(patient_prescriptions)
+    prescriptions_data = cursor.fetchall()
+    conn.close()
+    
+    result = []
+    for pres in prescriptions_data:
+        pres_dict = dict(pres)
+        pres_dict['doctor_name'] = f"Dr. {pres_dict['doctor_first']} {pres_dict['doctor_last']}"
+        result.append(pres_dict)
+    
+    return jsonify(result)
 
 # Route to display all usernames (admin only)
 @app.route('/user-credentials')
 def user_credentials():
+    """View all user credentials (admin only)"""
     if 'user_id' not in session or session['role'] != 'admin':
         flash('Access denied. Admin privileges required.', 'error')
         return redirect('/dashboard')
+    
+    all_users = get_all_users()
     
     credentials_html = '''
     <div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-3 pb-2 mb-3 border-bottom">
@@ -2894,19 +2886,20 @@ def user_credentials():
         'patient': []
     }
     
-    for user in users:
+    for user in all_users:
         full_name = f"{user['first_name']} {user['last_name']}"
-        status_badge = 'bg-success' if user['approval_status'] == APPROVED else ('bg-warning' if user['approval_status'] == PENDING else 'bg-danger')
-        roles[user['role']].append((user['username'], user['email'], full_name, user['approval_status'], user.get('created_at', 'Unknown'), status_badge))
+        roles[user['role']].append((user['username'], user['email'], full_name, user['approval_status'], user['created_at'] if user['created_at'] else 'Unknown'))
     
     for role, users_list in roles.items():
         if users_list:
+            table_class = 'primary' if role == 'admin' else 'info' if role == 'doctor' else 'warning' if role == 'nurse' else 'success'
             credentials_html += f'''
-                        <tr class="table-{'primary' if role=='admin' else 'info' if role=='doctor' else 'warning' if role=='nurse' else 'success'}">
+                        <tr class="table-{table_class}">
                             <td colspan="6"><strong>{role.upper()}S</strong></td>
                         </tr>
             '''
-            for username, email, full_name, status, created_at, status_badge in users_list:
+            for username, email, full_name, status, created_at in users_list:
+                status_badge = 'bg-success' if status == 'approved' else ('bg-warning' if status == 'pending' else 'bg-danger')
                 credentials_html += f'''
                         <tr>
                             <td>{role.title()}</td>
@@ -2928,50 +2921,36 @@ def user_credentials():
     
     return render_template_string(render_page(credentials_html, "User Credentials"))
 
-@app.route('/debug/data')
-def debug_data():
-    """Debug endpoint to view all stored data"""
-    if 'user_id' not in session or session['role'] != 'admin':
-        return jsonify({'error': 'Admin access required'}), 403
-    
-    data_summary = {
-        'users_count': len(users),
-        'patients_count': len(patients),
-        'appointments_count': len(appointments),
-        'medical_records_count': len(medical_records),
-        'consent_records_count': len(consent_records),
-        'prescriptions_count': len(prescriptions),
-        'pending_approvals_count': len(pending_approvals),
-        'users': users,
-        'patients': patients,
-        'appointments': appointments,
-        'medical_records': medical_records,
-        'consent_records': consent_records,
-        'prescriptions': prescriptions,
-        'pending_approvals': pending_approvals
-    }
-    
-    return jsonify(data_summary)
-
 # ==================== START THE APPLICATION ====================
-def create_app():
-    print("Starting SecureHealth Lesotho Application...")
-    print("Initializing in-memory data storage...")
-    initialize_data()
-    return app
 
 if __name__ == '__main__':
-    app = create_app()
-    print("Server running on http://localhost:5000")
-    print("\nPassword Requirements:")
-    print("   - At least 8 characters")
-    print("   - At least one uppercase letter")
-    print("   - At least one lowercase letter")
-    print("   - At least one digit")
-    print("   - At least one special character (!@#$%^&*(),.?\":{}|<>)")
-    print("\nAdmin Login Credentials:")
-    print("   Admin 1: adminmaster / AdminMaster2024!")
-    print("   Admin 2: superadmin / SuperAdmin2024!")
-    print("\nOpen your browser and go to: http://localhost:5000")
+    print("=" * 70)
+    print("🚀 Starting SecureHealth Lesotho with SQLite Database")
+    print("=" * 70)
+    
+    # Initialize database
+    init_db()
+    seed_data()
+    
+    print("\n✅ Database file: healthcare.db")
+    print("\n🔐 Admin Login Credentials:")
+    print("   • adminmaster / AdminMaster2024!")
+    print("   • superadmin / SuperAdmin2024!")
+    print("\n👤 Test Accounts:")
+    print("   • dr_thabo / Doctor123! (Doctor)")
+    print("   • dr_masechaba / Doctor456! (Doctor)")
+    print("   • dr_sefako / Doctor789! (Doctor)")
+    print("   • nurse_mpho / Nurse123! (Nurse)")
+    print("   • nurse_lineo / Nurse456! (Nurse)")
+    print("   • patient_tlali / Patient123! (Patient)")
+    print("   • patient_lerato / Patient456! (Patient)")
+    print("   • patient_thabiso / Patient789! (Patient)")
+    print("\n⏳ Pending Accounts (for testing approval):")
+    print("   • dr_pending / DoctorPending123!")
+    print("   • nurse_pending / NursePending123!")
+    print("   • patient_pending / PatientPending123!")
+    print("\n🌐 Server running on: http://localhost:5000")
+    print("=" * 70)
+    
     port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port, debug=False)
+    app.run(host="0.0.0.0", port=port, debug=True)
